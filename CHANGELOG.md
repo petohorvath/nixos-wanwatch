@@ -4,6 +4,10 @@ All notable changes to `nixos-wanwatch` are recorded here. Format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- Isolate `nix-unit`, `treefmt-nix`, `nix-nftypes`, and `nixos-nftzones` in `dev/_inputs/flake.nix` through `partitions.dev.extraInputsFlake` and drop `nix-unit` and `treefmt-nix` on `nix-libnet` with `follows = ""`, so consumers no longer lock or fetch development or VM-test-only inputs.
+
 ## [0.1.0] - 2026-10-31
 
 The first release: multi-WAN monitoring and single-active failover for NixOS.

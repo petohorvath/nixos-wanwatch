@@ -26,55 +26,8 @@
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flake-parts.follows = "flake-parts";
-        nix-unit.follows = "nix-unit";
-        treefmt-nix.follows = "treefmt-nix";
-      };
-    };
-
-    # Used only by the nftzones-integration VM scenario, which builds
-    # its nftables match with the nftypes DSL. nixos-nftzones follows
-    # this input, so every locked input follows a root input and the
-    # `nix-unit` check can pass each one as an override.
-    nix-nftypes = {
-      url = "github:petohorvath/nix-nftypes/v0.2.0";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        flake-parts.follows = "flake-parts";
-        nix-unit.follows = "nix-unit";
-        treefmt-nix.follows = "treefmt-nix";
-      };
-    };
-
-    # Used only by the nftzones-integration VM scenario.
-    nixos-nftzones = {
-      url = "github:petohorvath/nixos-nftzones/v0.1.0";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        flake-parts.follows = "flake-parts";
-        nix-unit.follows = "nix-unit";
-        treefmt-nix.follows = "treefmt-nix";
-        nix-libnet.follows = "nix-libnet";
-        nix-nftypes.follows = "nix-nftypes";
-      };
-    };
-
-    # Formats and lints the repository through its flake-parts module:
-    # `nix fmt` and the `treefmt` check. Its nixpkgs follows the root
-    # input, so the tools come from the locked nixpkgs.
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    # Runs the nix-unit suites through its flake-parts module. Its
-    # nixpkgs follows the root input, and the dev partition takes the
-    # nix-unit package from nixpkgs.
-    nix-unit = {
-      url = "github:nix-community/nix-unit";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
+        nix-unit.follows = "";
         treefmt-nix.follows = "";
-        nix-github-actions.follows = "";
       };
     };
   };
@@ -101,11 +54,14 @@
         "aarch64-linux"
       ];
 
-      # The development outputs evaluate in a separate partition, so
-      # the library, modules, and packages evaluate without `dev/`.
+      # Development outputs and their inputs evaluate in a separate
+      # partition, so consumers lock only runtime inputs.
       imports = [ flake-parts.flakeModules.partitions ];
 
-      partitions.dev.module = ./dev;
+      partitions.dev = {
+        extraInputsFlake = ./dev/_inputs;
+        module = ./dev;
+      };
 
       partitionedAttrs = {
         checks = "dev";

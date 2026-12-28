@@ -8,8 +8,13 @@
 { inputs, pkgs }:
 
 let
-  inherit (inputs.nix-nftypes.lib.dsl) mangle;
-  inherit (inputs.nix-nftypes.lib.dsl.fields) meta;
+  nftypes = import "${inputs.nix-nftypes}/lib" { inherit (inputs.nixpkgs) lib; };
+  nftzonesModule = inputs.flake-parts.lib.importApply "${inputs.nixos-nftzones}/nixos/module.nix" {
+    libnet = inputs.nix-libnet.lib;
+    inherit nftypes;
+  };
+  inherit (nftypes.dsl) mangle;
+  inherit (nftypes.dsl.fields) meta;
 in
 pkgs.testers.runNixOSTest {
   name = "wanwatch-nftzones-integration";
@@ -24,7 +29,7 @@ pkgs.testers.runNixOSTest {
     {
       imports = [
         inputs.self.nixosModules.default
-        inputs.nixos-nftzones.nixosModules.default
+        nftzonesModule
       ];
 
       boot.kernelModules = [ "dummy" ];
