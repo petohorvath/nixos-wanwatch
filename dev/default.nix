@@ -31,11 +31,13 @@
         packages = self.packages.${system};
       };
 
-      # The `nix-unit` check runs these suites in the sandbox, with
-      # every input passed as an override, so it fetches nothing.
+      # The `nix-unit` check runs these suites in a fixed-output sandbox:
+      # root inputs come from the store, and dev/_inputs/ sources load from
+      # their lock.
       nix-unit = {
         package = pkgs.nix-unit;
-        inputs = removeAttrs inputs [ "self" ];
+        inputs = builtins.intersectAttrs (import ../flake.nix).inputs inputs;
+        allowNetwork = true;
         enableSystemAgnostic = false;
         tests = {
           unit = import ../tests/unit { inherit (inputs) nix-libnet nixpkgs; };

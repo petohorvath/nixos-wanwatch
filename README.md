@@ -41,13 +41,7 @@ Add the flake as an input and import its module into the host's configuration:
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     wanwatch = {
       url = "github:petohorvath/nixos-wanwatch/v0.1.0";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        treefmt-nix.follows = "";
-        nix-unit.follows = "";
-        nix-nftypes.follows = "";
-        nixos-nftzones.follows = "";
-      };
+      inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
@@ -67,7 +61,7 @@ Add the flake as an input and import its module into the host's configuration:
 
 The `url` pins the `v0.1.0` release. To upgrade, change the tag after reading the release's entry in [`CHANGELOG.md`](./CHANGELOG.md).
 
-The `treefmt-nix`, `nix-unit`, `nix-nftypes`, and `nixos-nftzones` inputs serve only the flake's own checks. Setting their `follows` to `""` drops them, so they stay out of the host's `flake.lock`.
+Development and test-only inputs (`treefmt-nix`, `nix-unit`, `nix-nftypes`, and `nixos-nftzones`) live in `dev/_inputs/flake.nix`, so consumers do not lock or fetch them.
 
 ## Usage
 
