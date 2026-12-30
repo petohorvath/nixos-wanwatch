@@ -150,17 +150,11 @@ Coverage floors, lint rules, security hardening, and CI gates stay at their curr
 
 ## Agent skills
 
-### Issue tracker
+Shared agent workflow conventions live in `../meta/docs/agents/` in the devnix-labs workspace (`issue-tracker.md`, `triage-labels.md`, `domain.md`). Repository-specific settings:
 
-Issues live in GitHub Issues for `petohorvath/nixos-wanwatch`, managed with `gh`. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
+- **Issue tracker**: GitHub Issues for `petohorvath/nixos-wanwatch`; PRs as a request surface: no.
+- **Triage labels**: the five default triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).
+- **Domain docs**: single-context layout with root `GLOSSARY.md` and `docs/adr/`.
 
 ## Contributions
 
