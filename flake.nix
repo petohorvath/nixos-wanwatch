@@ -22,12 +22,10 @@
       relative paths resolve inside the store copy of this flake.
     */
     nix-libnet = {
-      url = "github:petohorvath/nix-libnet/v0.2.0";
+      url = "github:petohorvath/nix-libnet/v0.4.1";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flake-parts.follows = "flake-parts";
-        nix-unit.follows = "";
-        treefmt-nix.follows = "";
       };
     };
   };

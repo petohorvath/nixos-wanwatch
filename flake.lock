@@ -25,23 +25,21 @@
         "flake-parts": [
           "flake-parts"
         ],
-        "nix-unit": [],
         "nixpkgs": [
           "nixpkgs"
-        ],
-        "treefmt-nix": []
+        ]
       },
       "locked": {
-        "lastModified": 1793374482,
-        "narHash": "sha256-8ArpPnWApdkWU+zYjUuXxJK8euL62naxdoqIZ8wXouE=",
+        "lastModified": 1798729518,
+        "narHash": "sha256-n8R9Ir79TBgptIbumnvGQX4SP3lX8692w4jmyP+uXIQ=",
         "owner": "petohorvath",
         "repo": "nix-libnet",
-        "rev": "97594f42eb13b7e1faf93817b0d23f16e2751869",
+        "rev": "e13b8834e290f1ed6c1cfe838fa2f677c024a071",
         "type": "github"
       },
       "original": {
         "owner": "petohorvath",
-        "ref": "v0.2.0",
+        "ref": "v0.4.1",
         "repo": "nix-libnet",
         "type": "github"
       }
