@@ -6,7 +6,8 @@ All notable changes to `nixos-wanwatch` are recorded here. Format follows [Keep 
 
 ### Changed
 
-- Isolate `nix-unit`, `treefmt-nix`, `nix-nftypes`, and `nixos-nftzones` in `dev/_inputs/flake.nix` through `partitions.dev.extraInputsFlake` and drop `nix-unit` and `treefmt-nix` on `nix-libnet` with `follows = ""`, so consumers no longer lock or fetch development or VM-test-only inputs.
+- Isolate `nix-unit`, `treefmt-nix`, `nix-nftypes`, and `nixos-nftzones` in `dev/_inputs/flake.nix` through `partitions.dev.extraInputsFlake`, so consumers no longer lock or fetch development or VM-test-only inputs.
+- Bump `nix-libnet` from `v0.2.0` to `v0.4.1` and drop the obsolete `nix-unit` and `treefmt-nix` empty `follows` overrides now that `nix-libnet` isolates its own development inputs. Under `nix-libnet` `v0.4.0`, string module types merge to canonical text (`toString (parse value)`), so `lib.types.probeTarget` (and `services.wanwatch.wans.<name>.probe.targets.{v4,v6}`) now canonicalizes IPv6 addresses to RFC 5952 text (for example `2001:0DB8::1` merges to `2001:db8::1`), and `lib.types.probeTarget.mk` returns canonical text. **Migration:** update any assertion or downstream consumer that compares evaluated `probe.targets` strings against non-canonical IPv6 spellings.
 
 ## [0.1.0] - 2026-10-31
 
