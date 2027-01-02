@@ -4,6 +4,10 @@ All notable changes to `nixos-wanwatch` are recorded here. Format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- Recover the daemon's rtnetlink link and route subscribers in place via Resync after transient post-startup failures (closed subscription such as `ENOBUFS`, a dump interrupted on all four attempts, or transient OS resource errors): the affected subscriber closes the dead subscription, backs off from 250 ms up to 30 s, opens a fresh subscription before taking a fresh snapshot, and reconciles both current state and disappeared links or default routes without stopping the daemon ([ADR-0019](./docs/adr/0019-resync-rtnetlink-subscribers.md)). Startup failures and unrecoverable errors such as `EPERM` still stop the daemon.
+
 ### Changed
 
 - Isolate `nix-unit`, `treefmt-nix`, `nix-nftypes`, and `nixos-nftzones` in `dev/_inputs/flake.nix` through `partitions.dev.extraInputsFlake`, so consumers no longer lock or fetch development or VM-test-only inputs.

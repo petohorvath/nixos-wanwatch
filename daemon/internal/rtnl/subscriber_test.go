@@ -1,13 +1,16 @@
 package rtnl
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -349,29 +352,54 @@ func TestLinkSubscriberStartWiresSubscribeToRunLoop(t *testing.T) {
 // TestLinkSubscriberStartSurfacesErrorCallbackCause: when the
 // netlink receive goroutine dies it reports the cause through
 // ErrorCallback and closes the update channel. The subscriber must
-// surface that concrete cause, %w-chained — not a bare "channel
-// closed".
+// log that concrete cause — not a bare "channel closed" — and resync
+// rather than exiting.
 func TestLinkSubscriberStartSurfacesErrorCallbackCause(t *testing.T) {
 	t.Parallel()
-	want := errors.New("netlink: receive failed: ENOBUFS")
-	subscribe := func(ch chan<- netlink.LinkUpdate, _ <-chan struct{}, opts netlink.LinkSubscribeOptions) error {
-		// Mimic linkSubscribeAt on a fatal Receive error: report the
-		// cause via the callback, then close the update channel.
-		opts.ErrorCallback(want)
-		close(ch)
-		return nil
-	}
-	_, exited, err := (&LinkSubscriber{}).StartWith(context.Background(), subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan LinkEvent, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = <-exited
-	if !errors.Is(err, want) {
-		t.Errorf("err = %v, want ErrorCallback cause chained via %%w", err)
-	}
-	if !strings.Contains(err.Error(), "subscription ended") {
-		t.Errorf("err = %q, want 'subscription ended' context", err.Error())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		want := errors.New("netlink: receive failed: ENOBUFS")
+		calls := 0
+		subscribe := func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, opts netlink.LinkSubscribeOptions) error {
+			calls++
+			if calls == 1 {
+				// Mimic linkSubscribeAt on a fatal Receive error: report the
+				// cause via the callback, then close the update channel.
+				opts.ErrorCallback(want)
+				close(ch)
+				return nil
+			}
+			closeLinkUpdatesOnStop(ch, done)
+			return nil
+		}
+		s := &LinkSubscriber{Logger: logger}
+		_, exited, err := s.StartWith(ctx, subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-exited:
+			t.Fatalf("subscriber exited on closed subscription: %v", err)
+		default:
+		}
+		cancel()
+		if err := <-exited; !errors.Is(err, context.Canceled) {
+			t.Fatalf("exit err = %v, want context.Canceled", err)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, want.Error()) {
+			t.Errorf("logs missing ErrorCallback cause %q:\n%s", want, logs)
+		}
+		if !strings.Contains(logs, "subscription ended") {
+			t.Errorf("logs missing 'subscription ended' context:\n%s", logs)
+		}
+	})
 }
 
 // TestLinkSubscriberReadSnapshotWrapsListError: a netlink.LinkList
@@ -591,52 +619,51 @@ func TestLinkSubscriberStartReconcilesQueuedChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			var updates chan<- netlink.LinkUpdate
-			subscribe := func(ch chan<- netlink.LinkUpdate, _ <-chan struct{}, _ netlink.LinkSubscribeOptions) error {
-				updates = ch
-				return nil
-			}
-			listFn := func() ([]netlink.Link, error) {
-				for _, upd := range tc.queued {
-					updates <- upd
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var updates chan<- netlink.LinkUpdate
+				subscribe := func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, _ netlink.LinkSubscribeOptions) error {
+					updates = ch
+					closeLinkUpdatesOnStop(ch, done)
+					return nil
 				}
-				close(updates)
-				return tc.snapshot, nil
-			}
-			getFn := func(name string) (netlink.Link, error) {
-				for _, link := range tc.current {
-					if link.Attrs().Name == name {
-						return link, nil
+				listFn := func() ([]netlink.Link, error) {
+					for _, upd := range tc.queued {
+						updates <- upd
 					}
+					return tc.snapshot, nil
 				}
-				return nil, netlink.LinkNotFoundError{}
-			}
-			s := &LinkSubscriber{Interfaces: map[string]struct{}{"wan0": {}, "wan1": {}}}
-			out := make(chan LinkEvent, len(tc.queued))
-			snapshot, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := linkEventStrings(snapshot); !slices.Equal(got, tc.wantSnapshot) {
-				t.Errorf("snapshot = %v, want %v", got, tc.wantSnapshot)
-			}
-			select {
-			case err := <-exited:
-				if !errors.Is(err, errSubscriptionClosed) {
-					t.Fatalf("subscriber = %v, want subscription closed", err)
+				getFn := func(name string) (netlink.Link, error) {
+					for _, link := range tc.current {
+						if link.Attrs().Name == name {
+							return link, nil
+						}
+					}
+					return nil, netlink.LinkNotFoundError{}
 				}
-			case <-ctx.Done():
-				t.Fatal("subscriber did not finish draining queued changes")
-			}
-			var live []LinkEvent
-			for len(out) > 0 {
-				live = append(live, <-out)
-			}
-			if got := linkEventStrings(live); !slices.Equal(got, tc.wantLive) {
-				t.Errorf("live events = %v, want %v", got, tc.wantLive)
-			}
+				s := &LinkSubscriber{Interfaces: map[string]struct{}{"wan0": {}, "wan1": {}}}
+				out := make(chan LinkEvent, len(tc.queued))
+				snapshot, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := linkEventStrings(snapshot); !slices.Equal(got, tc.wantSnapshot) {
+					t.Errorf("snapshot = %v, want %v", got, tc.wantSnapshot)
+				}
+				synctest.Wait()
+				cancel()
+				if err := <-exited; !errors.Is(err, context.Canceled) {
+					t.Fatalf("subscriber = %v, want context.Canceled", err)
+				}
+				var live []LinkEvent
+				for len(out) > 0 {
+					live = append(live, <-out)
+				}
+				if got := linkEventStrings(live); !slices.Equal(got, tc.wantLive) {
+					t.Errorf("live events = %v, want %v", got, tc.wantLive)
+				}
+			})
 		})
 	}
 }

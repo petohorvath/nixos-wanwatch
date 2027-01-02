@@ -93,8 +93,9 @@ func TestRetryDump(t *testing.T) {
 	}
 }
 
-// TestRetryDumpNamesAttemptsWhenExhausted: the fatal error says how
-// many times the dump was tried, so a restart under churn is diagnosable.
+// TestRetryDumpNamesAttemptsWhenExhausted: the error says how many
+// times the dump was tried, so startup failures and Resync logs under
+// churn are diagnosable.
 func TestRetryDumpNamesAttemptsWhenExhausted(t *testing.T) {
 	t.Parallel()
 	calls := 0

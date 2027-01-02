@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +19,10 @@ type LinkSubscriber struct {
 	// Interfaces restricts emission to the named set. A nil map
 	// means "emit for every interface".
 	Interfaces map[string]struct{}
+
+	// Logger receives Resync failure and recovery logs. A nil
+	// Logger discards log output.
+	Logger *slog.Logger
 }
 
 // updateChanBuffer is the netlink-update channel capacity. Sized
@@ -37,10 +43,10 @@ var errSubscriptionClosed = errors.New("rtnl: subscription channel closed")
 // netlinkRcvBufBytes is the receive buffer size requested for the
 // rtnetlink subscription sockets. The kernel drops messages with
 // ENOBUFS when the socket buffer overflows during a flap storm —
-// and the library reports that as a fatal error — so size the
-// buffer up front to make overflow rare. Both subscribers force the
-// size with SO_RCVBUFFORCE (ReceiveBufferForceSize), which bypasses
-// the net.core.rmem_max cap that SO_RCVBUF obeys and needs
+// and the library closes the subscription on overflow — so size the
+// buffer up front to make overflow and Resyncs rare. Both subscribers
+// force the size with SO_RCVBUFFORCE (ReceiveBufferForceSize), which
+// bypasses the net.core.rmem_max cap that SO_RCVBUF obeys and needs
 // CAP_NET_ADMIN; the kernel doubles it to ~2 MiB. Without the
 // capability the subscription fails with EPERM rather than falling
 // back to a smaller buffer.
@@ -77,9 +83,12 @@ func translateSubClose(err error, subErr *atomic.Pointer[error], label string) e
 // Returning the snapshot rather than queuing it lets the caller fold
 // every WAN's carrier and operstate before its event loop starts, and
 // keeps a large dump from blocking on out before anything reads it.
-// The returned channel receives one terminal error and closes when
-// ctx is cancelled or the subscription fails. Start does not close
-// out.
+// After startup, a recoverable failure (see isRecoverable) triggers a
+// Resync: reopening the subscription with capped backoff and
+// reconciling from a fresh snapshot (reporting vanished links as
+// removed) instead of exiting. The returned channel receives one
+// terminal error and closes when ctx is cancelled or an unrecoverable
+// error occurs. Start does not close out.
 func (s *LinkSubscriber) Start(ctx context.Context, out chan<- LinkEvent) ([]LinkEvent, <-chan error, error) {
 	return s.StartWith(ctx, netlink.LinkSubscribeWithOptions, netlink.LinkList, netlink.LinkByName, out)
 }
@@ -89,11 +98,22 @@ func (s *LinkSubscriber) Start(ctx context.Context, out chan<- LinkEvent) ([]Lin
 // like LinkSubscribeWithOptions, and getFn must report a missing
 // link with netlink.LinkNotFoundError, just like LinkByName.
 func (s *LinkSubscriber) StartWith(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, out chan<- LinkEvent) ([]LinkEvent, <-chan error, error) {
+	state := make(map[string]LinkState)
+	open := func(ctx context.Context) (session, []LinkEvent, error) {
+		return s.open(ctx, subscribe, listFn, getFn, state, out)
+	}
+	return startWithResync(ctx, s.Logger, "link", open, out)
+}
+
+// open subscribes to RTNLGRP_LINK before reading a fresh link snapshot
+// into state, so no carrier change falls between the two. On failure or
+// cancellation it closes and drains the subscription before returning.
+func (s *LinkSubscriber) open(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, state map[string]LinkState, out chan<- LinkEvent) (session, []LinkEvent, error) {
 	updates := make(chan netlink.LinkUpdate, updateChanBuffer)
 	done := make(chan struct{})
 	// subErr captures the netlink library's fatal error from its
 	// receive goroutine; translateSubClose reads it after the close.
-	var subErr atomic.Pointer[error]
+	subErr := new(atomic.Pointer[error])
 	opts := netlink.LinkSubscribeOptions{
 		// ListExisting is omitted: the snapshot comes from LinkList
 		// after subscribing, so Start can return it.
@@ -103,26 +123,22 @@ func (s *LinkSubscriber) StartWith(ctx context.Context, subscribe linkSubscribeF
 	}
 	if err := subscribe(updates, done, opts); err != nil {
 		close(done)
-		return nil, nil, fmt.Errorf("rtnl: LinkSubscribe: %w", err)
+		return session{}, nil, fmt.Errorf("rtnl: LinkSubscribe: %w", err)
 	}
 	stop := func() { closeAndDrain(done, updates) }
-	state := make(map[string]LinkState)
 	snapshot, err := s.readSnapshot(ctx, listFn, state)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		stop()
-		return nil, nil, err
+		return session{}, nil, err
 	}
-	exited := make(chan error, 1)
-	go func() {
-		defer close(exited)
-		err := translateSubClose(s.runLoop(ctx, updates, getFn, state, out), &subErr, "link")
-		stop()
-		exited <- err
-	}()
-	return snapshot, exited, nil
+	return session{
+		run:    func(ctx context.Context) error { return s.runLoop(ctx, updates, getFn, state, out) },
+		subErr: subErr,
+		stop:   stop,
+	}, snapshot, nil
 }
 
 // linkSubscribeFn matches netlink.LinkSubscribeWithOptions.
@@ -135,16 +151,42 @@ type linkListFn func() ([]netlink.Link, error)
 type linkByNameFn func(name string) (netlink.Link, error)
 
 // readSnapshot reads the link snapshot before the subscription is
-// drained, recording each watched link in state. An interrupted dump
-// is read again, so state records complete dumps only.
+// drained, reconciling each watched link against state. An interrupted
+// dump is read again, so state records complete dumps only. Any
+// previously recorded link absent from the fresh dump is reported as
+// removed (carrier=down, operstate=notpresent) and evicted from state.
 func (s *LinkSubscriber) readSnapshot(ctx context.Context, listFn linkListFn, state map[string]LinkState) ([]LinkEvent, error) {
 	links, err := retryDump(ctx, listFn)
 	if err != nil {
 		return nil, fmt.Errorf("rtnl: LinkList: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(links))
 	var snapshot []LinkEvent
 	for _, link := range links {
+		name := link.Attrs().Name
+		if s.watches(name) {
+			seen[name] = struct{}{}
+		}
 		if ev, emit := s.handleUpdate(state, linkUpdateFromLink(link)); emit {
+			snapshot = append(snapshot, ev)
+		}
+	}
+	var gone []string
+	for name := range state {
+		if _, ok := seen[name]; !ok {
+			gone = append(gone, name)
+		}
+	}
+	slices.Sort(gone)
+	for _, name := range gone {
+		del := netlink.LinkUpdate{
+			Header: unix.NlMsghdr{Type: unix.RTM_DELLINK},
+			Link:   &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: name}},
+		}
+		if ev, emit := s.handleUpdate(state, del); emit {
 			snapshot = append(snapshot, ev)
 		}
 	}
@@ -193,7 +235,7 @@ func reconcileVia(ctx context.Context, getFn linkByNameFn, name string) (netlink
 	if err := ctx.Err(); err != nil {
 		return netlink.LinkUpdate{}, err
 	}
-	link, err := getFn(name)
+	link, err := retryDump(ctx, func() (netlink.Link, error) { return getFn(name) })
 	var notFound netlink.LinkNotFoundError
 	if errors.As(err, &notFound) {
 		return netlink.LinkUpdate{

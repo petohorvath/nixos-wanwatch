@@ -11,9 +11,11 @@ import (
 
 // startLinkSubscriber opens an rtnetlink subscription filtered to the
 // daemon's WAN interfaces and returns the startup link snapshot and
-// the LinkEvent channel. A subscriber that exits while ctx is live
-// calls `cancel` with the cause, taking the daemon down for a systemd
-// restart rather than running on blind (superviseSubsystem).
+// the LinkEvent channel. After startup, the subscriber recovers from
+// transient failures via Resync (reopening with capped backoff and
+// reconciling from a fresh snapshot). An unrecoverable exit while ctx
+// is live calls `cancel` with the cause, taking the daemon down for a
+// systemd restart rather than running on blind (superviseSubsystem).
 //
 // Start establishes the live subscription before reading the link
 // snapshot, so a carrier change during startup cannot be missed, and
@@ -21,7 +23,7 @@ import (
 // rtnl.LinkSubscriber.Start.
 func startLinkSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cfg *config.Config, logger *slog.Logger) ([]rtnl.LinkEvent, <-chan rtnl.LinkEvent, error) {
 	watched := watchedInterfaces(cfg)
-	s := &rtnl.LinkSubscriber{Interfaces: watched}
+	s := &rtnl.LinkSubscriber{Interfaces: watched, Logger: logger}
 	events := make(chan rtnl.LinkEvent, 64)
 	snapshot, exited, err := s.Start(ctx, events)
 	if err != nil {
@@ -36,7 +38,9 @@ func startLinkSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cf
 // to the daemon's WAN interfaces and returns the startup route
 // snapshot and the RouteEvent channel. The daemon uses these events to
 // learn the current default-route gateway on each WAN's interface from
-// the kernel's main RIB.
+// the kernel's main RIB. After startup, the subscriber recovers from
+// transient failures via Resync; an unrecoverable exit still stops the
+// daemon via superviseSubsystem.
 //
 // Start establishes the live subscription before reading the route
 // snapshot. Buffered and subsequent notifications trigger current-route
@@ -44,7 +48,7 @@ func startLinkSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cf
 // route history to Apply or State.
 func startRouteSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cfg *config.Config, logger *slog.Logger) ([]rtnl.RouteEvent, <-chan rtnl.RouteEvent, error) {
 	watched := watchedInterfaces(cfg)
-	s := &rtnl.RouteSubscriber{Interfaces: watched}
+	s := &rtnl.RouteSubscriber{Interfaces: watched, Logger: logger}
 	events := make(chan rtnl.RouteEvent, 64)
 	snapshot, exited, err := s.Start(ctx, events)
 	if err != nil {
