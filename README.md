@@ -139,14 +139,17 @@ let
   mark = config.services.wanwatch.marks.home-uplink;
 in
 {
-  networking.nftables.tables.wanwatch-steering = {
-    family = "inet";
-    content = ''
-      chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname "br-lan" meta mark set ${toString mark}
-      }
-    '';
+  networking.nftables = {
+    enable = true;
+    tables.wanwatch-steering = {
+      family = "inet";
+      content = ''
+        chain prerouting {
+          type filter hook prerouting priority mangle; policy accept;
+          iifname "br-lan" meta mark set ${toString mark}
+        }
+      '';
+    };
   };
 }
 ```
@@ -173,19 +176,22 @@ let
   mark = config.services.wanwatch.marks.home-uplink;
 in
 {
-  networking.nftables.tables.wanwatch-steering = {
-    family = "inet";
-    content = ''
-      chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname "br-lan" meta mark set ${toString mark}
-      }
+  networking.nftables = {
+    enable = true;
+    tables.wanwatch-steering = {
+      family = "inet";
+      content = ''
+        chain prerouting {
+          type filter hook prerouting priority mangle; policy accept;
+          iifname "br-lan" meta mark set ${toString mark}
+        }
 
-      chain forward {
-        type filter hook forward priority filter; policy accept;
-        meta mark ${toString mark} oifname != { "eth0", "wwan0" } drop
-      }
-    '';
+        chain forward {
+          type filter hook forward priority filter; policy accept;
+          meta mark ${toString mark} oifname != { "eth0", "wwan0" } drop
+        }
+      '';
+    };
   };
 }
 ```
