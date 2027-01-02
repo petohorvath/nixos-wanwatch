@@ -139,19 +139,66 @@ let
   mark = config.services.wanwatch.marks.home-uplink;
 in
 {
-  networking.nftables.tables.wanwatch-steering = {
-    family = "inet";
-    content = ''
-      chain prerouting {
-        type filter hook prerouting priority mangle; policy accept;
-        iifname "br-lan" meta mark set ${toString mark}
-      }
-    '';
+  networking.nftables = {
+    enable = true;
+    tables.wanwatch-steering = {
+      family = "inet";
+      content = ''
+        chain prerouting {
+          type filter hook prerouting priority mangle; policy accept;
+          iifname "br-lan" meta mark set ${toString mark}
+        }
+      '';
+    };
   };
 }
 ```
 
 Most routers also apply source NAT on the Group's WAN interfaces; because it matches every interface in the Group, it follows the route to whichever Member is selected. [`docs/nftzones-integration.md`](./docs/nftzones-integration.md) shows the complete setup with [nixos-nftzones](https://github.com/petohorvath/nixos-nftzones), including SNAT and what changes on a failover.
+
+### Failover, not confinement
+
+Policy routing steers marked traffic to the Group's Selection; it does not stop marked packets from leaving through an interface outside the Group.
+
+At startup, `wanwatchd` installs each Group's fwmark rule for both IPv4 and IPv6, regardless of which Families its Members serve. On a Decision, Apply writes default routes into the Group's routing table only for the Families the selected WAN serves (and skips a Family whose broadcast WAN has no discovered Gateway yet). Whenever the Group's routing table has no matching route for a packet's Family, Linux policy routing continues past the Group's rule to the main table and sends the packet by its route there, normally the main table's default route.
+
+A Group's routing table has no route for a Family in cases such as:
+
+- **Unserved Family:** no Member selected so far serves that Family. Because the `inet` prerouting rule above marks IPv4 and IPv6 packets alike, a VPN-only Group whose Members serve only IPv4 sends marked IPv6 traffic out through the main table's default route.
+- **No route written yet:** no earlier route exists for that Family in the table, and Apply has not written one — before the Group's first Decision, while no Member is healthy from startup, while a failed route write keeps the initial Decision pending, or while the selected broadcast WAN has no discovered Gateway yet.
+- **Kernel-dropped route:** the kernel removes a route that Apply previously wrote — for example when the interface is removed, taken administratively down, or loses its IPv4 address — and no subsequent Decision or main-table default-route observation rewrites it.
+
+To confine marked traffic to a Group's Members, drop marked packets in the firewall when their egress interface is outside the Group, for both Families. Extending the `inet` table above with a `forward` chain applies the rule to both IPv4 and IPv6 forwarded traffic:
+
+```nix
+{ config, ... }:
+let
+  mark = config.services.wanwatch.marks.home-uplink;
+in
+{
+  networking.nftables = {
+    enable = true;
+    tables.wanwatch-steering = {
+      family = "inet";
+      content = ''
+        chain prerouting {
+          type filter hook prerouting priority mangle; policy accept;
+          iifname "br-lan" meta mark set ${toString mark}
+        }
+
+        chain forward {
+          type filter hook forward priority filter; policy accept;
+          meta mark ${toString mark} oifname != { "eth0", "wwan0" } drop
+        }
+      '';
+    };
+  };
+}
+```
+
+Keep the `oifname` set in sync with the Group's Members; traffic routed to an unlisted Member interface is dropped.
+
+The `prerouting` chain marks traffic arriving on `br-lan` (including packets addressed to the router itself, which match the `local` routing table and do not enter `forward`), and the `forward` chain filters only forwarded traffic. Neither covers packets originated by the router itself.
 
 ## Hooks
 
@@ -221,8 +268,9 @@ The daemon runs as the `wanwatch` user and group, which the module creates. Its 
 - Failover is single-active: each Group routes through one Member at a time, and `primary-backup` is the only Strategy. Load balancing is not supported.
 - Probes use ICMP and ICMPv6 echo only; TCP, HTTP, and DNS probes are not available.
 - The daemon does not reload its configuration; `nixos-rebuild switch` restarts the service whenever the rendered configuration changes ([ADR-0006](./docs/adr/0006-restart-only-reconfiguration.md)). During the restart, `/run/wanwatch`, with `state.json` and the metrics socket, is briefly absent.
-- When no Member of a Group is healthy, the daemon leaves the Group's last default route in place.
-- When the Selection moves to a WAN that serves fewer Families, the dropped Family keeps its previous route.
+- A Group provides failover, not confinement: marked traffic falls through to the main table whenever the Group's routing table has no route for its Family. Enforce confinement in the firewall; see [Failover, not confinement](#failover-not-confinement).
+- When no Member of a Group is healthy, the daemon writes no routes and leaves any remaining routes in the Group's table untouched while the kernel keeps them; see [Failover, not confinement](#failover-not-confinement).
+- When the Selection moves to a WAN that serves fewer Families, the daemon leaves any existing route for the dropped Family untouched until the kernel drops it or a later Apply writes one.
 - The conntrack flush that runs when traffic moves to another WAN blocks the daemon's other work while it runs. On Linux 6.12 and later the kernel deletes the vacated WAN's IPv4 entries in one request, which took about 0.2 s for a full table on a fast x86 server. On older kernels, and for IPv6 on every kernel, the daemon reads the table and deletes each matching entry, which can take seconds on a large table.
 - When traffic moves to another WAN, the daemon flushes conntrack entries by the vacated WAN's addresses. When several Groups share that WAN, the flush also resets the flows of the Groups that still route through it; those flows reconnect through the same WAN.
 - Gateway discovery reads a default route that uses a next-hop object (`nhid`) only through the kernel's compatibility expansion. With `net.ipv4.nexthop_compat_mode = 0`, such a route gives its WAN no Gateway, and removing a member from a next-hop group does not update the Gateway until the next route change on the interface.

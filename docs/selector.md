@@ -44,7 +44,7 @@ type Active struct {
 var NoActive = Active{}
 ```
 
-When `Active == NoActive`, the daemon writes no routes for the Group. The previous default route and the fwmark rule stay in place until a Member recovers.
+When `Active == NoActive`, the daemon writes no routes for the Group and leaves the fwmark rules and any remaining Group-table routes untouched until a Member recovers. If the kernel drops those routes or none existed for a Family, marked traffic falls through to the main table; see [Failover, not confinement](../README.md#failover-not-confinement).
 
 ## Strategy: `primary-backup`
 

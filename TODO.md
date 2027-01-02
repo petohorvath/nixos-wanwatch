@@ -67,6 +67,17 @@ retains the old v6 route untouched. Decide: clear vs retain.
 docs/nftzones-integration.md; add a `services.wanwatch.global.staleRoutes`
 enum once policy lands.
 
+### Opt-in `unreachable` default in Group tables
+
+When a Group's routing table has no route for a Family, marked traffic
+falls through to the main table
+([`README.md`](./README.md#failover-not-confinement)). An opt-in
+high-metric `unreachable` default route per (Group, Family) in the
+Group table would stop fall-through at the routing layer while keeping
+normal failover routes preferred at a lower metric. Whether wanwatch
+should enforce confinement is a public-contract decision; until then,
+operators enforce confinement in the firewall.
+
 ### Remove stale fwmark rules
 
 `EnsureRule` removes copies of a Group's current fwmark rule, but a
