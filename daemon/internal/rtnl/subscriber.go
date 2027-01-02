@@ -82,7 +82,8 @@ func translateSubClose(err error, subErr *atomic.Pointer[error], label string) e
 //
 // out carries batches: one event per live change, and every event of a
 // Resync together. A consumer that folds a whole batch before acting
-// never acts on one link's change while another link's view is stale.
+// never acts on part of a Resync. Links that change together while the
+// subscription is live still arrive as separate batches.
 //
 // Returning the snapshot rather than queuing it lets the caller fold
 // every WAN's carrier and operstate before its event loop starts, and
@@ -199,8 +200,8 @@ func (s *LinkSubscriber) readSnapshot(ctx context.Context, listFn linkListFn, st
 
 // runLoop treats each update on a watched interface as an
 // invalidation, reads that link's current state, and queues a
-// one-event batch when it differs from state. It exits on cancellation, a
-// failed link read, or subscription closure.
+// one-event batch when it differs from state. It exits on
+// cancellation, a failed link read, or subscription closure.
 func (s *LinkSubscriber) runLoop(ctx context.Context, updates <-chan netlink.LinkUpdate, getFn linkByNameFn, state map[string]LinkState, out chan<- []LinkEvent) error {
 	for {
 		select {

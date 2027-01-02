@@ -11,11 +11,12 @@ import (
 
 // startLinkSubscriber opens an rtnetlink subscription filtered to the
 // daemon's WAN interfaces and returns the startup link snapshot and
-// the channel of LinkEvent batches. After startup, the subscriber recovers from
-// transient failures via Resync (reopening with capped backoff and
-// reconciling from a fresh snapshot). An unrecoverable exit while ctx
-// is live calls `cancel` with the cause, taking the daemon down for a
-// systemd restart rather than running on blind (superviseSubsystem).
+// the channel of LinkEvent batches. After startup, the subscriber
+// recovers from transient failures via Resync (reopening with capped
+// backoff and reconciling from a fresh snapshot). An unrecoverable exit
+// while ctx is live calls `cancel` with the cause, taking the daemon
+// down for a systemd restart rather than running on blind
+// (superviseSubsystem).
 //
 // Start establishes the live subscription before reading the link
 // snapshot, so a carrier change during startup cannot be missed, and
