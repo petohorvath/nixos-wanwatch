@@ -8,7 +8,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -144,5 +146,104 @@ func TestBuildInfoLabels(t *testing.T) {
 	want := `wanwatch_build_info{goversion="go1.26.0",revision="abc1234",version="0.1.0"} 1`
 	if body := scrape(t, r); !strings.Contains(body, want) {
 		t.Errorf("scrape missing %q; body:\n%s", want, body)
+	}
+}
+
+// blockingCollector stalls Prometheus Gather calls until release is
+// closed, letting concurrent-scrape tests hold in-flight slots
+// deterministically without sleeping.
+type blockingCollector struct {
+	desc    *prometheus.Desc
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c *blockingCollector) Collect(ch chan<- prometheus.Metric) {
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	<-c.release
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, 1)
+}
+
+func TestHandlerLimitsConcurrentScrapes(t *testing.T) {
+	t.Parallel()
+	const capScrapes = 4
+
+	r := New()
+	collector := &blockingCollector{
+		desc:    prometheus.NewDesc("wanwatch_test_blocking", "test helper", nil, nil),
+		started: make(chan struct{}, capScrapes+1),
+		release: make(chan struct{}),
+	}
+	r.reg.MustRegister(collector)
+	h := r.Handler()
+
+	var wg sync.WaitGroup
+	codes := make([]int, capScrapes)
+	for i := range capScrapes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+			h.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		}()
+	}
+
+	// Wait until every in-flight slot is occupied inside Gather.
+	for range capScrapes {
+		select {
+		case <-collector.started:
+		case <-time.After(2 * time.Second):
+			close(collector.release)
+			t.Fatal("timed out waiting for in-flight scrapes to start")
+		}
+	}
+
+	// An extra concurrent scrape must fail fast with 503 instead of
+	// entering Gather.
+	overDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+		h.ServeHTTP(rec, req)
+		overDone <- rec.Code
+	}()
+
+	select {
+	case code := <-overDone:
+		if code != http.StatusServiceUnavailable {
+			close(collector.release)
+			wg.Wait()
+			t.Fatalf("over-cap scrape status = %d, want %d", code, http.StatusServiceUnavailable)
+		}
+	case <-time.After(200 * time.Millisecond):
+		close(collector.release)
+		wg.Wait()
+		<-overDone
+		t.Fatal("over-cap scrape blocked instead of returning 503")
+	}
+
+	close(collector.release)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("in-flight scrape %d status = %d, want 200", i, code)
+		}
+	}
+
+	// Once in-flight scrapes finish, the handler accepts scrapes again.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("post-release scrape status = %d, want 200", rec.Code)
 	}
 }

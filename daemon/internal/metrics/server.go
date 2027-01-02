@@ -1,12 +1,14 @@
 package metrics
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -16,10 +18,34 @@ import (
 // docs/metrics.md.
 const DefaultSocketMode os.FileMode = 0o660
 
-// shutdownTimeout bounds how long Serve waits for in-flight scrapes
-// to finish after ctx is cancelled. Prometheus scrapes are short
-// (<1s typical) so 5s is generous.
-const shutdownTimeout = 5 * time.Second
+// Server timeout and connection-cap defaults.
+//   - ReadHeaderTimeout (5s) and ReadTimeout (10s) bound slow header
+//     and body reads over the local Unix socket, where a normal
+//     bodyless GET /metrics arrives in microseconds.
+//   - WriteTimeout (10s) bounds writing the response so a client that
+//     stops reading cannot pin a handler goroutine and connection
+//     indefinitely, while leaving wide headroom over sub-millisecond
+//     local scrapes.
+//   - IdleTimeout (60s) lets Telegraf (default 10s interval, 30s
+//     example in docs/metrics.md) reuse keep-alive connections across
+//     scrapes while reaping abandoned idle connections.
+//   - MaxConnections (16) caps simultaneously accepted Unix-socket
+//     connections, leaving headroom for Telegraf's reused connections,
+//     additional scrapers, and manual curls while keeping excess
+//     connections in the kernel backlog instead of consuming daemon
+//     file descriptors.
+const (
+	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = 10 * time.Second
+	defaultWriteTimeout      = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
+	defaultMaxConnections    = 16
+)
+
+// defaultShutdownTimeout bounds how long Serve waits for in-flight
+// scrapes to finish after ctx is cancelled. Prometheus scrapes are
+// short (<1s typical) so 5s is generous.
+const defaultShutdownTimeout = 5 * time.Second
 
 // Server binds the metrics endpoint to a Unix domain socket. One
 // per daemon instance — Serve blocks until ctx is cancelled, so
@@ -34,6 +60,15 @@ type Server struct {
 	// Handler is the HTTP handler mounted at /metrics — typically
 	// Registry.Handler(). Required.
 	Handler http.Handler
+
+	// Unexported test hooks; zero values fall back to the package
+	// default constants.
+	readHeaderTimeout time.Duration
+	readTimeout       time.Duration
+	writeTimeout      time.Duration
+	idleTimeout       time.Duration
+	shutdownTimeout   time.Duration
+	maxConnections    int
 }
 
 // Serve listens on s.Socket and serves /metrics until ctx is
@@ -65,17 +100,21 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = listener.Close()
 		return fmt.Errorf("metrics: chmod %s: %w", s.Socket, err)
 	}
+	limited := newLimitListener(listener, cmp.Or(s.maxConnections, defaultMaxConnections))
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", s.Handler)
 	srv := &http.Server{
 		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: cmp.Or(s.readHeaderTimeout, defaultReadHeaderTimeout),
+		ReadTimeout:       cmp.Or(s.readTimeout, defaultReadTimeout),
+		WriteTimeout:      cmp.Or(s.writeTimeout, defaultWriteTimeout),
+		IdleTimeout:       cmp.Or(s.idleTimeout, defaultIdleTimeout),
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		err := srv.Serve(listener)
+		err := srv.Serve(limited)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
@@ -84,13 +123,85 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutCtx, cancel := context.WithTimeout(context.Background(), cmp.Or(s.shutdownTimeout, defaultShutdownTimeout))
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			// Active connections did not drain within the shutdown
+			// bound; force-close them so sockets and cap slots are
+			// released promptly.
+			_ = srv.Close()
+		}
 		// Joined with the cancellation, Serve's error still reads as an
 		// orderly shutdown to the caller instead of being dropped.
 		return errors.Join(ctx.Err(), <-errCh)
 	case err := <-errCh:
 		return err
 	}
+}
+
+// limitListener wraps a net.Listener so at most cap(sem) accepted
+// connections are open simultaneously. Acquiring a slot before
+// calling Accept keeps excess connections in the kernel listen
+// backlog instead of allocating file descriptors in the daemon.
+type limitListener struct {
+	net.Listener
+	sem       chan struct{}
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func newLimitListener(l net.Listener, maxConns int) *limitListener {
+	return &limitListener{
+		Listener: l,
+		sem:      make(chan struct{}, maxConns),
+		done:     make(chan struct{}),
+	}
+}
+
+func (l *limitListener) acquire() bool {
+	select {
+	case <-l.done:
+		return false
+	case l.sem <- struct{}{}:
+		return true
+	}
+}
+
+func (l *limitListener) release() {
+	<-l.sem
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	if !l.acquire() {
+		return nil, net.ErrClosed
+	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		l.release()
+		return nil, err
+	}
+	return &limitListenerConn{Conn: c, release: l.release}, nil
+}
+
+func (l *limitListener) Close() error {
+	// Close the underlying listener before closing done so any
+	// concurrent Accept that won the select against done sees an
+	// already-closed listener and releases its slot immediately.
+	err := l.Listener.Close()
+	l.closeOnce.Do(func() { close(l.done) })
+	return err
+}
+
+type limitListenerConn struct {
+	net.Conn
+	releaseOnce sync.Once
+	release     func()
+}
+
+func (c *limitListenerConn) Close() error {
+	// Close the descriptor before releasing the slot so the next
+	// Accept cannot observe more than cap(sem) open descriptors.
+	err := c.Conn.Close()
+	c.releaseOnce.Do(c.release)
+	return err
 }
