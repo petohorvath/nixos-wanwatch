@@ -39,14 +39,19 @@ concurrency:
 jobs:
   # `go mod` hygiene. The daemon's deps are vendored under
   # `daemon/vendor/` and every flake check runs Go with
-  # `-mod=vendor`, which checks vendor/ against go.mod but never
-  # re-derives go.mod itself — so a stale `// indirect` annotation
-  # or an unused `require` passes every other job untouched.
-  # `go mod tidy -diff` re-derives go.mod/go.sum and exits
-  # non-zero if they would change; `go mod verify` confirms the
-  # module cache matches go.sum. This needs network — the pruned
-  # module graph is not vendored — so unlike the daemon checks it
-  # runs as a plain job, not a hermetic flake check.
+  # `-mod=vendor`, which checks `vendor/modules.txt` against
+  # `go.mod` but neither verifies the vendored files against the
+  # modules pinned in `go.sum` nor re-derives `go.mod` itself — so
+  # an altered vendored file, a stale `// indirect` annotation, or
+  # an unused `require` passes every other job untouched.
+  # `go mod verify` confirms the downloaded module cache matches
+  # `go.sum`; `go mod vendor -o` regenerates the vendor tree from
+  # that verified cache (`GOPROXY=off`), and `diff -rq` compares it
+  # recursively with `daemon/vendor/`; and `go mod tidy -diff`
+  # re-derives `go.mod`/`go.sum` and exits non-zero if they would
+  # change. This needs network — the pruned module graph is not
+  # vendored — so unlike the daemon checks it runs as a plain job,
+  # not a hermetic flake check.
   go-mod:
     name: go.mod hygiene
     runs-on: ubuntu-latest
@@ -64,6 +69,15 @@ jobs:
           purge-primary-key: never
       - name: Verify modules against go.sum
         run: nix develop --command bash -c 'cd daemon && go mod download && go mod verify'
+      - name: Verify daemon/vendor matches verified modules
+        run: |
+          nix develop --command bash -euo pipefail <<'EOF'
+          cd daemon
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          GOPROXY=off go mod vendor -o "$tmp/vendor"
+          diff -rq --no-dereference "$tmp/vendor" vendor
+          EOF
       - name: Verify go.mod and go.sum are tidy
         run: nix develop --command bash -c 'cd daemon && go mod tidy -diff'
 
