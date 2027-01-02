@@ -8,11 +8,11 @@
 | ---- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1    | wanwatch (module)         | Publishes each Group's user-declared `mark` and `table` as `config.services.wanwatch.marks.<group>` and `.tables.<group>`.                                                                                                                                                                                       |
 | 2    | wanwatch (daemon)         | At startup, installs `ip rule add fwmark <mark> table <table>` and its IPv6 equivalent unless a rule with the same mark, mask, and table and no other selector exists, and removes any copies. A narrower rule, such as one that also matches an `iif`, is left alone. The kernel assigns the rule's preference. |
-| 3    | wanwatch (daemon)         | On every Decision, writes the Selection's default route into the Group's table for each Family.                                                                                                                                                                                                                  |
+| 3    | wanwatch (daemon)         | On every Decision, writes the Selection's default route into the Group's table for each Family the selected WAN serves (when its Gateway is known, or `scope link` for a point-to-point WAN).                                                                                                                    |
 | 4    | nftzones (user)           | Sets `meta mark set <mark>` in `sroute` or `droute` rules, referencing `config.services.wanwatch.marks.<group>`.                                                                                                                                                                                                 |
 | 5    | nftzones (user, optional) | Adds an `snat` rule for egress out of the WAN zone. It follows the active interface because the route does.                                                                                                                                                                                                      |
 
-One table ID serves both Families: the same `table <table>` exists in the IPv4 and IPv6 routing tables, and one Decision populates both.
+One table ID serves both Families: the same `table <table>` exists in the IPv4 and IPv6 routing tables, and a Decision populates each Family the selected WAN serves.
 
 ## End-to-end example
 
@@ -73,7 +73,7 @@ This configuration has the following effect:
 1. `services.wanwatch.marks.home-uplink` is the integer declared in `services.wanwatch.groups.home-uplink.mark`, re-exposed read-only so downstream modules reference it by name.
 2. The nftzones `mangle` rule renders to `meta mark set 0x3e8` (1000).
 3. At startup, `wanwatchd` adds `ip rule add fwmark 0x3e8 table 1000` and its IPv6 equivalent, unless an earlier start already did.
-4. On every Decision, `wanwatchd` rewrites table `1000`'s default route per Family for the Selection.
+4. On every Decision, `wanwatchd` rewrites table `1000`'s default route for each Family the selected WAN serves.
 5. The nftzones `snat` rule masquerades LAN traffic leaving the `wan-home` zone. It applies to every interface in the zone, so it follows the daemon's route changes.
 
 ## What changes on a Decision
@@ -94,7 +94,7 @@ nft rule (sroutes.lan-via-home): nft rule:                   (unchanged)
   meta mark set 0x3e8              meta mark set 0x3e8
 ```
 
-The mark, the policy rule, and the nftables ruleset stay stable. A Family the new Member does not serve keeps its previous route; the stale-route policy is tracked in [`TODO.md`](../TODO.md).
+The mark, the policy rule, and the nftables ruleset stay stable. The daemon leaves any route for a Family the new Member does not serve untouched while the kernel keeps it; when a Family has no route in table `1000`, marked traffic falls through to the main table ([Failover, not confinement](../README.md#failover-not-confinement)). The stale-route policy is tracked in [`TODO.md`](../TODO.md).
 
 ## Why reference marks by name
 
@@ -137,5 +137,6 @@ DNAT (inbound port forwarding) is asymmetric: inbound flows arrive on the active
 ## Out of scope
 
 - **Load balancing.** Selection is single-active; see [ADR 0001](./adr/0001-single-active-failover.md).
+- **Confinement.** Policy routing does not prevent fall-through to the main table when the Group's table lacks a route for a Family; drop marked traffic leaving outside the Group's WAN zone in the firewall ([Failover, not confinement](../README.md#failover-not-confinement)).
 - **Per-flow policy.** The mark is per Group. To route two LAN flows through different WANs at once, declare two Groups (for example `home-uplink` and `voip-uplink`) and two `sroute` rules.
 - **IPv6 prefix delegation.** wanwatch only writes default routes through discovered Gateways and never touches addressing. Prefix-delegation changes belong to the network manager, such as systemd-networkd.
