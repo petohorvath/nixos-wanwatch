@@ -126,13 +126,22 @@ func (d *daemon) prime(ctx context.Context, snapshot startupSnapshot) {
 	for _, e := range snapshot.routes {
 		d.gateways.set(e.Iface, e.Family, e.Gateway)
 	}
-	change := health.Change{Republish: len(snapshot.routes) > 0}
-	for _, e := range snapshot.links {
+	change := d.foldLinks(snapshot.links)
+	change.Republish = change.Republish || len(snapshot.routes) > 0
+	d.publishHealthChange(ctx, change, reasonCarrier)
+}
+
+// foldLinks folds every LinkEvent into WAN Health and merges what they
+// changed, so the caller recomputes Groups only once every WAN's link
+// state is current.
+func (d *daemon) foldLinks(events []rtnl.LinkEvent) health.Change {
+	var change health.Change
+	for _, e := range events {
 		c := d.health.Link(e)
 		change.Flipped = append(change.Flipped, c.Flipped...)
 		change.Republish = change.Republish || c.Republish
 	}
-	d.publishHealthChange(ctx, change, reasonCarrier)
+	return change
 }
 
 // handleProbeResult forwards a per-cycle result to WAN Health, then
@@ -150,12 +159,14 @@ func (d *daemon) handleProbeResult(ctx context.Context, r probe.ProbeResult) {
 	}
 }
 
-// handleLinkEvent forwards carrier/operstate to WAN Health, which
-// folds the event into every WAN on the interface before reporting.
-// Carrier-down fast-tracks those WANs to unhealthy without waiting
-// for the probe to time out.
-func (d *daemon) handleLinkEvent(ctx context.Context, e rtnl.LinkEvent) {
-	d.publishHealthChange(ctx, d.health.Link(e), reasonCarrier)
+// handleLinkEvents folds a batch's carrier/operstate into WAN Health
+// before recomputing any Group. A Resync batch can report several links
+// that changed while the subscription was down; recomputing after each
+// could switch a Group onto a WAN whose carrier loss comes later in the
+// batch. Carrier-down fast-tracks those WANs to unhealthy without
+// waiting for the probe to time out.
+func (d *daemon) handleLinkEvents(ctx context.Context, events []rtnl.LinkEvent) {
+	d.publishHealthChange(ctx, d.foldLinks(events), reasonCarrier)
 }
 
 // publishHealthChange recomputes every Group containing a WAN whose

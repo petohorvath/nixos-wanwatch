@@ -24,7 +24,7 @@ func startEventLoop(tb testing.TB) (chan<- watchdogChallenge, context.CancelFunc
 	go func() {
 		defer close(done)
 		eventLoop(ctx, h.d,
-			make(chan probe.ProbeResult), make(chan rtnl.LinkEvent), make(chan rtnl.RouteEvent),
+			make(chan probe.ProbeResult), make(chan []rtnl.LinkEvent), make(chan rtnl.RouteEvent),
 			challenges)
 	}()
 	return challenges, cancel, done

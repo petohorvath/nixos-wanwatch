@@ -78,7 +78,11 @@ _Avoid_: old WAN, previous WAN
 
 **Repair**:
 An Apply that rewrites every Family of the committed Selection's routes after a refresh of them failed. It is not a Decision.
-_Avoid_: reconcile, resync
+_Avoid_: reconcile, Resync
+
+**Resync**:
+Reopening an rtnetlink subscriber after a transient post-startup failure and reconciling its view from a fresh kernel snapshot, including links and default routes that disappeared while the subscription was down. Unlike **Repair**, it refreshes the daemon's observations rather than rewriting Group tables directly.
+_Avoid_: Repair, restart
 
 **State**:
 The published view of every WAN's Health and every Group's Selection.

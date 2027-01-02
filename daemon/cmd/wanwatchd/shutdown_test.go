@@ -79,14 +79,14 @@ func TestStopDropsQueuedEvents(t *testing.T) {
 			queue(h, h.probes, lossy("primary", probe.FamilyV4))
 		}},
 		{"link event", func(h *harness) {
-			queue(h, h.links, carrier("eth0", false))
+			queue(h, h.links, []rtnl.LinkEvent{carrier("eth0", false)})
 		}},
 		{"route event", func(h *harness) {
 			queue(h, h.routes, gateway("eth0", probe.FamilyV6, "2001:db8::2"))
 		}},
 		{"one of each", func(h *harness) {
 			queue(h, h.probes, lossy("primary", probe.FamilyV4))
-			queue(h, h.links, carrier("eth0", false))
+			queue(h, h.links, []rtnl.LinkEvent{carrier("eth0", false)})
 			queue(h, h.routes, gateway("eth0", probe.FamilyV6, "2001:db8::2"))
 		}},
 	} {
@@ -139,7 +139,7 @@ func TestStopEndsInFlightHandler(t *testing.T) {
 		errorsBefore := applyRouteErrorsIn(t, h, "home", "guest")
 
 		h.kernel.hold(opIfIndex, "eth0", h.ctx.Done())
-		send(h, h.links, carrier("eth0", true))
+		send(h, h.links, []rtnl.LinkEvent{carrier("eth0", true)})
 		synctest.Wait() // the first Group's lookup holds
 
 		h.Stop()
@@ -166,7 +166,9 @@ func TestHandlersStopOnceCancelled(t *testing.T) {
 		name   string
 		handle func(*daemon, context.Context)
 	}{
-		{"link event", func(d *daemon, ctx context.Context) { d.handleLinkEvent(ctx, carrier("eth0", false)) }},
+		{"link event", func(d *daemon, ctx context.Context) {
+			d.handleLinkEvents(ctx, []rtnl.LinkEvent{carrier("eth0", false)})
+		}},
 		{"probe result", func(d *daemon, ctx context.Context) { d.handleProbeResult(ctx, lossy("primary", probe.FamilyV4)) }},
 		{"route event", func(d *daemon, ctx context.Context) {
 			d.handleRouteEvent(ctx, gateway("eth0", probe.FamilyV4, "192.0.2.99"))

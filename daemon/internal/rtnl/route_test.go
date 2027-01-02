@@ -1,13 +1,16 @@
 package rtnl
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -40,7 +43,7 @@ func mkSub(watched map[string]struct{}, idx2name map[int]string) *RouteSubscribe
 			if name, ok := idx2name[idx]; ok {
 				return name, nil
 			}
-			return "", fmt.Errorf("no iface at index %d", idx)
+			return "", netlink.LinkNotFoundError{}
 		},
 	}
 }
@@ -125,7 +128,10 @@ func TestRouteFamilyFromAFDefaultsV4(t *testing.T) {
 // yields at most one candidate, and returns that candidate's event.
 func handleRoute(t *testing.T, s *RouteSubscriber, upd netlink.RouteUpdate) (RouteEvent, bool) {
 	t.Helper()
-	candidates := s.handleUpdate(upd)
+	candidates, err := s.handleUpdate(upd)
+	if err != nil {
+		t.Fatalf("handleUpdate = %v, want nil", err)
+	}
 	if len(candidates) > 1 {
 		t.Fatalf("handleUpdate = %d candidates for a single-path route, want at most 1", len(candidates))
 	}
@@ -317,7 +323,7 @@ func TestRouteRunLoopForwardsEvent(t *testing.T) {
 	listFn := func(netlink.Link, int) ([]netlink.Route, error) {
 		return []netlink.Route{mkRouteUpdate(unix.RTM_NEWROUTE, unix.AF_INET, unix.RT_TABLE_MAIN, net.ParseIP("192.0.2.1"), 3, nil).Route}, nil
 	}
-	go func() { errCh <- s.runLoop(ctx, updates, listFn, out) }()
+	go func() { errCh <- s.runLoop(ctx, updates, listFn, map[routeKey]struct{}{}, out) }()
 
 	select {
 	case ev := <-out:
@@ -340,7 +346,7 @@ func TestRouteRunLoopReturnsOnUpdatesClosed(t *testing.T) {
 	out := make(chan RouteEvent, 1)
 	close(updates)
 
-	err := (&RouteSubscriber{}).runLoop(context.Background(), updates, emptyRouteList, out)
+	err := (&RouteSubscriber{}).runLoop(context.Background(), updates, emptyRouteList, map[routeKey]struct{}{}, out)
 	if !errors.Is(err, errSubscriptionClosed) {
 		t.Fatalf("runLoop on closed channel = %v, want errSubscriptionClosed", err)
 	}
@@ -353,7 +359,7 @@ func TestRouteRunLoopCancelsBetweenUpdates(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := (&RouteSubscriber{}).runLoop(ctx, updates, emptyRouteList, out)
+	err := (&RouteSubscriber{}).runLoop(ctx, updates, emptyRouteList, map[routeKey]struct{}{}, out)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
@@ -392,7 +398,7 @@ func TestRouteRunLoopSkipsNonMatchingUpdate(t *testing.T) {
 			}
 			out := make(chan RouteEvent, 1)
 
-			err := s.runLoop(t.Context(), updates, listFn, out)
+			err := s.runLoop(t.Context(), updates, listFn, map[routeKey]struct{}{}, out)
 			if !errors.Is(err, errSubscriptionClosed) {
 				t.Fatalf("runLoop = %v, want errSubscriptionClosed", err)
 			}
@@ -423,7 +429,7 @@ func TestRouteRunLoopCancelsBlockedSend(t *testing.T) {
 	}
 	out := make(chan RouteEvent) // No consumer: the send blocks.
 	errCh := make(chan error, 1)
-	go func() { errCh <- s.runLoop(ctx, updates, listFn, out) }()
+	go func() { errCh <- s.runLoop(ctx, updates, listFn, map[routeKey]struct{}{}, out) }()
 
 	// After the read, runLoop's only exit is the send's cancellation.
 	select {
@@ -489,10 +495,12 @@ func TestInterfaceNameByIndexRejectsBogusIndex(t *testing.T) {
 	t.Parallel()
 	// 0x7fff_ffff is "highly unlikely to be a real ifindex"; the
 	// kernel won't hand out an ifindex that large in any realistic
-	// runner. interfaceNameByIndex must surface the underlying
-	// net.InterfaceByIndex error rather than crashing.
-	if _, err := interfaceNameByIndex(0x7fffffff); err == nil {
-		t.Error("interfaceNameByIndex(bogus) = nil err, want non-nil")
+	// runner. interfaceNameByIndex must surface netlink.LinkNotFoundError
+	// so callers can distinguish a vanished link from an OS error.
+	_, err := interfaceNameByIndex(0x7fffffff)
+	var notFound netlink.LinkNotFoundError
+	if !errors.As(err, &notFound) {
+		t.Errorf("interfaceNameByIndex(bogus) = %v, want LinkNotFoundError", err)
 	}
 }
 
@@ -537,7 +545,7 @@ func TestRouteSubscriberStartWiresSubscribeToRunLoop(t *testing.T) {
 			if idx == 7 {
 				return "eth0", nil
 			}
-			return "", errors.New("not found")
+			return "", netlink.LinkNotFoundError{}
 		},
 	}
 	out := make(chan RouteEvent, 1)
@@ -617,7 +625,7 @@ func TestRouteSubscriberReadSnapshotEmitsPerFamilyDefaults(t *testing.T) {
 			if idx == 7 {
 				return "eth0", nil
 			}
-			return "", errors.New("not found")
+			return "", netlink.LinkNotFoundError{}
 		},
 	}
 	snapshot, err := s.readSnapshot(t.Context(), listFn)
@@ -638,26 +646,52 @@ func TestRouteSubscriberReadSnapshotEmitsPerFamilyDefaults(t *testing.T) {
 
 // TestRouteSubscriberStartSurfacesErrorCallbackCause: the route
 // twin of the link-subscriber cause-surfacing test — a dead
-// subscription must surface the ErrorCallback's cause, %w-chained.
+// subscription must log the ErrorCallback's cause and resync rather
+// than exiting.
 func TestRouteSubscriberStartSurfacesErrorCallbackCause(t *testing.T) {
 	t.Parallel()
-	want := errors.New("netlink: receive failed: ENOBUFS")
-	subscribe := func(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, opts netlink.RouteSubscribeOptions) error {
-		opts.ErrorCallback(want)
-		close(ch)
-		return nil
-	}
-	_, done, err := (&RouteSubscriber{}).StartWith(context.Background(), subscribe, emptyRouteList, make(chan RouteEvent, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = <-done
-	if !errors.Is(err, want) {
-		t.Fatalf("err = %v, want ErrorCallback cause chained via %%w", err)
-	}
-	if !strings.Contains(err.Error(), "subscription ended") {
-		t.Errorf("err = %q, want 'subscription ended' context", err.Error())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		want := errors.New("netlink: receive failed: ENOBUFS")
+		calls := 0
+		subscribe := func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, opts netlink.RouteSubscribeOptions) error {
+			calls++
+			if calls == 1 {
+				opts.ErrorCallback(want)
+				close(ch)
+				return nil
+			}
+			closeRouteUpdatesOnStop(ch, done)
+			return nil
+		}
+		s := &RouteSubscriber{Logger: logger}
+		_, exited, err := s.StartWith(ctx, subscribe, emptyRouteList, make(chan RouteEvent, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-exited:
+			t.Fatalf("subscriber exited on closed subscription: %v", err)
+		default:
+		}
+		cancel()
+		if err := <-exited; !errors.Is(err, context.Canceled) {
+			t.Fatalf("exit err = %v, want context.Canceled", err)
+		}
+		logs := logBuf.String()
+		if !strings.Contains(logs, want.Error()) {
+			t.Errorf("logs missing ErrorCallback cause %q:\n%s", want, logs)
+		}
+		if !strings.Contains(logs, "subscription ended") {
+			t.Errorf("logs missing 'subscription ended' context:\n%s", logs)
+		}
+	})
 }
 
 func emptyRouteList(netlink.Link, int) ([]netlink.Route, error) { return nil, nil }
@@ -802,81 +836,79 @@ func TestRouteSubscriberStartReconcilesQueuedChanges(t *testing.T) {
 // testRouteStartupHistory starts a RouteSubscriber on eth0 whose
 // first family route list returns snapshot and every later one
 // current. The queued updates reach the subscription either while
-// the snapshot is read or after Start returns; then the subscription
-// closes. It checks the snapshot Start returned and the events the
-// live loop queued.
+// the snapshot is read or after Start returns. It checks the snapshot
+// Start returned and the events the live loop queued.
 func testRouteStartupHistory(t *testing.T, family int, snapshot, current []netlink.Route, queued []netlink.RouteUpdate, afterStart bool, wantSnapshot, wantLive []string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	s := mkSub(map[string]struct{}{"eth0": {}}, map[int]string{7: "eth0"})
-	var updates chan<- netlink.RouteUpdate
-	subscribe := func(ch chan<- netlink.RouteUpdate, _ <-chan struct{}, opts netlink.RouteSubscribeOptions) error {
-		if opts.ListExisting {
-			t.Error("ListExisting enabled despite malformed library dump request")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := mkSub(map[string]struct{}{"eth0": {}}, map[int]string{7: "eth0"})
+		var updates chan<- netlink.RouteUpdate
+		subscribe := func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, opts netlink.RouteSubscribeOptions) error {
+			if opts.ListExisting {
+				t.Error("ListExisting enabled despite malformed library dump request")
+			}
+			updates = ch
+			closeRouteUpdatesOnStop(ch, done)
+			return nil
 		}
-		updates = ch
-		return nil
-	}
-	sendHistory := func() {
-		for _, upd := range queued {
-			updates <- upd
+		sendHistory := func() {
+			for _, upd := range queued {
+				updates <- upd
+			}
 		}
-		close(updates)
-	}
-	listed := false
-	listFn := func(_ netlink.Link, af int) ([]netlink.Route, error) {
-		if af != family {
-			return nil, nil
+		listed := false
+		listFn := func(_ netlink.Link, af int) ([]netlink.Route, error) {
+			if af != family {
+				return nil, nil
+			}
+			if listed {
+				return current, nil
+			}
+			listed = true
+			if !afterStart {
+				sendHistory()
+			}
+			return snapshot, nil
 		}
-		if listed {
-			return current, nil
+		out := make(chan RouteEvent, len(wantLive))
+		started, exited, err := s.StartWith(ctx, subscribe, listFn, out)
+		if err != nil {
+			t.Fatal(err)
 		}
-		listed = true
-		if !afterStart {
+		if afterStart {
 			sendHistory()
 		}
-		return snapshot, nil
-	}
-	out := make(chan RouteEvent, len(wantLive))
-	started, exited, err := s.StartWith(ctx, subscribe, listFn, out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterStart {
-		sendHistory()
-	}
-	select {
-	case err := <-exited:
-		if !errors.Is(err, errSubscriptionClosed) {
-			t.Fatalf("subscriber = %v, want subscription closed", err)
+		synctest.Wait()
+		cancel()
+		if err := <-exited; !errors.Is(err, context.Canceled) {
+			t.Fatalf("subscriber = %v, want context.Canceled", err)
 		}
-	case <-ctx.Done():
-		t.Fatal("subscriber did not finish draining queued changes")
-	}
-	var live []RouteEvent
-	for len(out) > 0 {
-		live = append(live, <-out)
-	}
-	for _, check := range []struct {
-		name   string
-		events []RouteEvent
-		want   []string
-	}{
-		{"snapshot", started, wantSnapshot},
-		{"live events", live, wantLive},
-	} {
-		var got []string
-		for _, ev := range check.events {
-			if ev.Iface != "eth0" || ev.Family != routeFamilyFromAF(family) {
-				t.Errorf("%s: event = %+v, want eth0/%v", check.name, ev, routeFamilyFromAF(family))
+		var live []RouteEvent
+		for len(out) > 0 {
+			live = append(live, <-out)
+		}
+		for _, check := range []struct {
+			name   string
+			events []RouteEvent
+			want   []string
+		}{
+			{"snapshot", started, wantSnapshot},
+			{"live events", live, wantLive},
+		} {
+			var got []string
+			for _, ev := range check.events {
+				if ev.Iface != "eth0" || ev.Family != routeFamilyFromAF(family) {
+					t.Errorf("%s: event = %+v, want eth0/%v", check.name, ev, routeFamilyFromAF(family))
+				}
+				got = append(got, ev.Op.String()+" "+ev.Gateway.String())
 			}
-			got = append(got, ev.Op.String()+" "+ev.Gateway.String())
+			if !slices.Equal(got, check.want) {
+				t.Errorf("%s = %v, want %v", check.name, got, check.want)
+			}
 		}
-		if !slices.Equal(got, check.want) {
-			t.Errorf("%s = %v, want %v", check.name, got, check.want)
-		}
-	}
+	})
 }
 
 // TestRouteSubscriberStartReturnsSnapshotLargerThanOut: Start returns
@@ -1069,69 +1101,100 @@ func TestRouteSubscriberStartSnapshotFailureUnblocksReceiver(t *testing.T) {
 
 func TestRouteSubscriberReconcileFailureUnblocksReceiver(t *testing.T) {
 	t.Parallel()
-	for _, want := range []error{errors.New("route read failed"), netlink.ErrDumpInterrupted} {
-		t.Run(want.Error(), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		want        error
+		recoverable bool
+	}{
+		{name: "fatal read error", want: errors.New("route read failed"), recoverable: false},
+		{name: "interrupted dump triggers resync", want: netlink.ErrDumpInterrupted, recoverable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			finished := make(chan struct{})
-			upd := mkRouteUpdate(unix.RTM_NEWROUTE, unix.AF_INET, unix.RT_TABLE_MAIN, net.ParseIP("192.0.2.1"), 7, nil)
-			subscribe := func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, _ netlink.RouteSubscribeOptions) error {
-				ch <- upd
-				for i := 1; i < cap(ch); i++ {
-					ch <- netlink.RouteUpdate{}
-				}
-				go func() {
-					defer close(finished)
-					defer close(ch)
-					// Two sends keep the receiver blocked after runLoop
-					// takes the first update and the fresh read fails.
-					for range 2 {
-						select {
-						case ch <- netlink.RouteUpdate{}:
-						case <-ctx.Done():
-							return
-						}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				finished := make(chan struct{})
+				upd := mkRouteUpdate(unix.RTM_NEWROUTE, unix.AF_INET, unix.RT_TABLE_MAIN, net.ParseIP("192.0.2.1"), 7, nil)
+				subCalls := 0
+				subscribe := func(ch chan<- netlink.RouteUpdate, done <-chan struct{}, _ netlink.RouteSubscribeOptions) error {
+					subCalls++
+					if subCalls > 1 {
+						closeRouteUpdatesOnStop(ch, done)
+						return nil
 					}
-					<-done
-				}()
-				return nil
-			}
-			listed := false
-			listFn := func(_ netlink.Link, family int) ([]netlink.Route, error) {
-				if family != unix.AF_INET {
-					return nil, nil
+					ch <- upd
+					for i := 1; i < cap(ch); i++ {
+						ch <- netlink.RouteUpdate{}
+					}
+					go func() {
+						defer close(finished)
+						defer close(ch)
+						// Two sends keep the receiver blocked after runLoop
+						// takes the first update and the fresh read fails.
+						for range 2 {
+							select {
+							case ch <- netlink.RouteUpdate{}:
+							case <-ctx.Done():
+								return
+							}
+						}
+						<-done
+					}()
+					return nil
 				}
-				if !listed {
-					listed = true
-					return nil, nil
+				listed := false
+				listFn := func(_ netlink.Link, family int) ([]netlink.Route, error) {
+					if family != unix.AF_INET {
+						return nil, nil
+					}
+					if !listed {
+						listed = true
+						return nil, nil
+					}
+					if subCalls > 1 {
+						return nil, nil
+					}
+					// Interrupted dumps may return partial results with an
+					// error. None of those routes may reach the consumer.
+					return []netlink.Route{upd.Route}, tc.want
 				}
-				// Interrupted dumps may return partial results with an
-				// error. None of those routes may reach the consumer.
-				return []netlink.Route{upd.Route}, want
-			}
-			s := mkSub(map[string]struct{}{"eth0": {}}, map[int]string{7: "eth0"})
-			out := make(chan RouteEvent, 1)
-			_, exited, err := s.StartWith(ctx, subscribe, listFn, out)
-			if err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case err := <-exited:
-				if !errors.Is(err, want) || !strings.Contains(err.Error(), "rtnl: RouteList") {
-					t.Errorf("subscriber = %v; want wrapped %v", err, want)
+				s := mkSub(map[string]struct{}{"eth0": {}}, map[int]string{7: "eth0"})
+				out := make(chan RouteEvent, 1)
+				_, exited, err := s.StartWith(ctx, subscribe, listFn, out)
+				if err != nil {
+					t.Fatal(err)
 				}
-			case <-ctx.Done():
-				t.Fatal("subscriber stayed blocked after route read failure")
-			}
-			select {
-			case <-finished:
-			case <-ctx.Done():
-				t.Fatal("netlink receiver stayed blocked after route read failure")
-			}
-			if len(out) != 0 {
-				t.Error("failed route read emitted a Gateway observation")
-			}
+				synctest.Wait()
+				select {
+				case <-finished:
+				default:
+					t.Fatal("netlink receiver stayed blocked after route read failure")
+				}
+				if tc.recoverable {
+					select {
+					case err := <-exited:
+						t.Fatalf("subscriber exited on recoverable error: %v", err)
+					default:
+					}
+					cancel()
+					if err := <-exited; !errors.Is(err, context.Canceled) {
+						t.Errorf("exit err = %v, want context.Canceled", err)
+					}
+				} else {
+					select {
+					case err := <-exited:
+						if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), "rtnl: RouteList") {
+							t.Errorf("subscriber = %v; want wrapped %v", err, tc.want)
+						}
+					default:
+						t.Fatal("subscriber stayed blocked after fatal route read failure")
+					}
+				}
+				if len(out) != 0 {
+					t.Error("failed route read emitted a Gateway observation")
+				}
+			})
 		})
 	}
 }
@@ -1196,7 +1259,7 @@ func discoverDefaults(t *testing.T, s *RouteSubscriber, routes []netlink.Route, 
 	updates <- upd
 	close(updates)
 	out := make(chan RouteEvent, 8)
-	if err := s.runLoop(t.Context(), updates, listFn, out); !errors.Is(err, errSubscriptionClosed) {
+	if err := s.runLoop(t.Context(), updates, listFn, map[routeKey]struct{}{}, out); !errors.Is(err, errSubscriptionClosed) {
 		t.Fatalf("runLoop = %v, want errSubscriptionClosed", err)
 	}
 	close(out)

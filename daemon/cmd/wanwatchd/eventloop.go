@@ -8,7 +8,7 @@ import (
 )
 
 // eventLoop is the daemon's central dispatch. Routes each
-// ProbeResult / LinkEvent / RouteEvent through `d`'s Decision
+// ProbeResult / LinkEvent batch / RouteEvent through `d`'s Decision
 // pipeline and acknowledges watchdog challenges only while this
 // goroutine is able to service its select loop.
 //
@@ -21,7 +21,7 @@ func eventLoop(
 	ctx context.Context,
 	d *daemon,
 	probeResults <-chan probe.ProbeResult,
-	linkEvents <-chan rtnl.LinkEvent,
+	linkEvents <-chan []rtnl.LinkEvent,
 	routeEvents <-chan rtnl.RouteEvent,
 	watchdogChallenges <-chan watchdogChallenge,
 ) {
@@ -36,11 +36,11 @@ func eventLoop(
 				return
 			}
 			d.handleProbeResult(ctx, r)
-		case e := <-linkEvents:
+		case events := <-linkEvents:
 			if ctx.Err() != nil {
 				return
 			}
-			d.handleLinkEvent(ctx, e)
+			d.handleLinkEvents(ctx, events)
 		case e := <-routeEvents:
 			if ctx.Err() != nil {
 				return
@@ -65,7 +65,7 @@ func serve(
 	ctx context.Context,
 	d *daemon,
 	probeResults <-chan probe.ProbeResult,
-	linkEvents <-chan rtnl.LinkEvent,
+	linkEvents <-chan []rtnl.LinkEvent,
 	routeEvents <-chan rtnl.RouteEvent,
 	watchdogChallenges <-chan watchdogChallenge,
 ) {
