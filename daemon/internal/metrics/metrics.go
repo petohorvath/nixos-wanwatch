@@ -25,12 +25,13 @@ import (
 // in this package — `wanwatch_*` per docs/metrics.md.
 const Namespace = "wanwatch"
 
-// Scrape handler limits. A normal scrape gathers ~20 in-memory
-// series in under a millisecond; 4 concurrent scrapes gives headroom
-// for Telegraf, a second scraper, and ad-hoc manual curls at the
-// same instant while bounding concurrent gather and gzip memory.
-// scrapeTimeout sits below defaultWriteTimeout so a stalled handler
-// can return 503 before the connection write deadline fires.
+// Scrape handler limits. A normal scrape gathers the registered
+// in-memory metrics in under a millisecond; capping concurrent
+// scrapes gives headroom for Telegraf, a second scraper, and ad-hoc
+// manual curls at the same instant while bounding concurrent gather
+// and gzip memory. scrapeTimeout sits below defaultWriteTimeout so a
+// stalled handler can return 503 before the connection write deadline
+// fires.
 const (
 	maxConcurrentScrapes = 4
 	scrapeTimeout        = 5 * time.Second

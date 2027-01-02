@@ -19,17 +19,18 @@ import (
 const DefaultSocketMode os.FileMode = 0o660
 
 // Server timeout and connection-cap defaults.
-//   - ReadHeaderTimeout (5s) and ReadTimeout (10s) bound slow header
-//     and body reads over the local Unix socket, where a normal
-//     bodyless GET /metrics arrives in microseconds.
-//   - WriteTimeout (10s) bounds writing the response so a client that
-//     stops reading cannot pin a handler goroutine and connection
+//   - ReadHeaderTimeout and ReadTimeout bound slow header and body
+//     reads over the local Unix socket, where a normal bodyless
+//     GET /metrics arrives in microseconds.
+//   - WriteTimeout bounds writing the response so a client that stops
+//     reading cannot pin a handler goroutine and connection
 //     indefinitely, while leaving wide headroom over sub-millisecond
 //     local scrapes.
-//   - IdleTimeout (60s) lets Telegraf (default 10s interval, 30s
-//     example in docs/metrics.md) reuse keep-alive connections across
-//     scrapes while reaping abandoned idle connections.
-//   - MaxConnections (16) caps simultaneously accepted Unix-socket
+//   - IdleTimeout lets Telegraf (default 10s scrape interval in
+//     docs/metrics.md, 30s example in nixos/telegraf.nix) reuse
+//     keep-alive connections across scrapes while reaping abandoned
+//     idle connections.
+//   - MaxConnections caps simultaneously accepted Unix-socket
 //     connections, leaving headroom for Telegraf's reused connections,
 //     additional scrapers, and manual curls while keeping excess
 //     connections in the kernel backlog instead of consuming daemon
@@ -61,7 +62,7 @@ type Server struct {
 	// Registry.Handler(). Required.
 	Handler http.Handler
 
-	// Unexported test hooks; zero values fall back to the package
+	// Unexported test overrides; zero values fall back to the package
 	// default constants.
 	readHeaderTimeout time.Duration
 	readTimeout       time.Duration
@@ -71,10 +72,22 @@ type Server struct {
 	maxConnections    int
 }
 
+func (s *Server) httpServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: cmp.Or(s.readHeaderTimeout, defaultReadHeaderTimeout),
+		ReadTimeout:       cmp.Or(s.readTimeout, defaultReadTimeout),
+		WriteTimeout:      cmp.Or(s.writeTimeout, defaultWriteTimeout),
+		IdleTimeout:       cmp.Or(s.idleTimeout, defaultIdleTimeout),
+	}
+}
+
 // Serve listens on s.Socket and serves /metrics until ctx is
 // cancelled or the listener errors. On ctx cancellation, in-flight
-// requests get shutdownTimeout to finish before the listener is
-// torn down.
+// requests get the shutdown bound to finish; any connections still
+// active past that bound are force-closed. On a listener error, open
+// connections are closed before Serve returns so a retry does not
+// accumulate connections past the cap.
 func (s *Server) Serve(ctx context.Context) error {
 	if s.Socket == "" {
 		return fmt.Errorf("metrics: Socket is empty")
@@ -100,17 +113,15 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = listener.Close()
 		return fmt.Errorf("metrics: chmod %s: %w", s.Socket, err)
 	}
+	return s.serveListener(ctx, listener)
+}
+
+func (s *Server) serveListener(ctx context.Context, listener net.Listener) error {
 	limited := newLimitListener(listener, cmp.Or(s.maxConnections, defaultMaxConnections))
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", s.Handler)
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: cmp.Or(s.readHeaderTimeout, defaultReadHeaderTimeout),
-		ReadTimeout:       cmp.Or(s.readTimeout, defaultReadTimeout),
-		WriteTimeout:      cmp.Or(s.writeTimeout, defaultWriteTimeout),
-		IdleTimeout:       cmp.Or(s.idleTimeout, defaultIdleTimeout),
-	}
+	srv := s.httpServer(mux)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -135,6 +146,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		// orderly shutdown to the caller instead of being dropped.
 		return errors.Join(ctx.Err(), <-errCh)
 	case err := <-errCh:
+		// Close connections accepted by this Serve call so a retry
+		// cannot stack new connections on top of leaked ones.
+		_ = srv.Close()
 		return err
 	}
 }
