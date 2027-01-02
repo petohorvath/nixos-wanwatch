@@ -15,6 +15,7 @@ package metrics
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -23,6 +24,18 @@ import (
 // Namespace is the Prometheus metric-name prefix for every metric
 // in this package — `wanwatch_*` per docs/metrics.md.
 const Namespace = "wanwatch"
+
+// Scrape handler limits. A normal scrape gathers the registered
+// in-memory metrics in under a millisecond; capping concurrent
+// scrapes gives headroom for Telegraf, a second scraper, and ad-hoc
+// manual curls at the same instant while bounding concurrent gather
+// and gzip memory. scrapeTimeout sits below defaultWriteTimeout so a
+// stalled handler can return 503 before the connection write deadline
+// fires.
+const (
+	maxConcurrentScrapes = 4
+	scrapeTimeout        = 5 * time.Second
+)
 
 // routeDurationBuckets spans 100 µs to 1 s. A route write is one
 // netlink round trip that usually takes well under a millisecond, so
@@ -216,5 +229,8 @@ func (r *Registry) SetBuildInfo(version, revision, goversion string) {
 // Handler returns the http.Handler that serves the Prometheus
 // scrape endpoint. Mount it under /metrics in the Server.
 func (r *Registry) Handler() http.Handler {
-	return promhttp.HandlerFor(r.reg, promhttp.HandlerOpts{})
+	return promhttp.HandlerFor(r.reg, promhttp.HandlerOpts{
+		MaxRequestsInFlight: maxConcurrentScrapes,
+		Timeout:             scrapeTimeout,
+	})
 }

@@ -134,3 +134,11 @@ sudo -u telegraf curl --unix-socket /run/wanwatch/metrics.sock \
 ```
 
 Keep scrape intervals at 10 s or longer except when debugging; shorter intervals load the daemon without improving observability.
+
+### Resource limits
+
+The metrics server applies fixed internal limits so scraper traffic stays bounded within the daemon process:
+
+- Up to 16 open connections at once; additional connections wait in the kernel listen backlog until an existing connection closes.
+- Up to 4 concurrent scrapes in flight; excess concurrent scrapes receive `503 Service Unavailable`.
+- Timeouts of 5 s for request headers, 10 s for full request reads, 5 s for scrape handling, 10 s for response writes, and 60 s for idle keep-alive connections.
