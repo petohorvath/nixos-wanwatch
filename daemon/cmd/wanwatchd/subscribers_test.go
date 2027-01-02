@@ -1,10 +1,12 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/petohorvath/nixos-wanwatch/daemon/internal/config"
 	"github.com/petohorvath/nixos-wanwatch/daemon/internal/rtnl"
+	"github.com/petohorvath/nixos-wanwatch/daemon/internal/selector"
 )
 
 func TestWatchedInterfaces(t *testing.T) {
@@ -110,4 +112,55 @@ func TestDaemonHandlesResyncDisappearances(t *testing.T) {
 			active: "backup",
 		},
 	})
+}
+
+// TestResyncBatchSkipsDownedStandby verifies that a link Resync batch is
+// folded into Health as a whole before any Group recomputes: when the
+// Selection and its preferred standby both lost carrier while the
+// subscription was down, the Group switches straight to the WAN that is
+// still healthy, whatever order the batch lists the links in.
+func TestResyncBatchSkipsDownedStandby(t *testing.T) {
+	t.Parallel()
+	primaryDown, backupDown := carrier("eth0", false), carrier("wwan0", false)
+	for _, tc := range []struct {
+		name  string
+		batch []rtnl.LinkEvent
+	}{
+		{"Selection listed first", []rtnl.LinkEvent{primaryDown, backupDown}},
+		{"standby listed first", []rtnl.LinkEvent{backupDown, primaryDown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := baseConfig()
+			tertiary := cfg.Wans["backup"]
+			tertiary.Name, tertiary.Interface, tertiary.PointToPoint = "tertiary", "wg0", true
+			cfg.Wans["tertiary"] = tertiary
+			cfg.Groups["home"].Members["tertiary"] = selector.Member{Wan: "tertiary", Priority: 3}
+			h := newHarness(t, cfg)
+			if err := h.StartFrom(startupSnapshot{links: []rtnl.LinkEvent{
+				carrier("eth0", true), carrier("wwan0", true), carrier("wg0", true),
+			}}); err != nil {
+				t.Fatalf("StartFrom = %v, want nil", err)
+			}
+			h.Trace()
+			before := readCounter(t, h.metrics.StatePublications)
+
+			h.Link(tc.batch...)
+
+			var hooks []string
+			for _, hook := range h.hooks()[1:] {
+				hooks = append(hooks, string(hook.Event)+" "+hook.WanOld+"→"+hook.WanNew)
+			}
+			if want := []string{"switch primary→tertiary"}; !slices.Equal(hooks, want) {
+				t.Errorf("Hooks = %v, want %v", hooks, want)
+			}
+			if active := selectionOf(h.State(), "home"); active != "tertiary" {
+				t.Errorf("State Selection = %q, want tertiary", active)
+			}
+			// One for the Decision, one for the batch's link states.
+			if n := readCounter(t, h.metrics.StatePublications) - before; n != 2 {
+				t.Errorf("batch published State %v times, want 2", n)
+			}
+		})
+	}
 }

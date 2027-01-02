@@ -69,13 +69,14 @@ func loggerOrDiscard(l *slog.Logger) *slog.Logger {
 
 // startWithResync opens the initial subscription and snapshot
 // synchronously, then spawns the background goroutine that drives the
-// live loop and Resyncs on recoverable failures.
+// live loop and Resyncs on recoverable failures. deliver hands each
+// Resync's events to the consumer.
 func startWithResync[E any](
 	ctx context.Context,
 	logger *slog.Logger,
 	label string,
 	open func(context.Context) (session, []E, error),
-	out chan<- E,
+	deliver func(context.Context, []E) error,
 ) ([]E, <-chan error, error) {
 	sess, snapshot, err := open(ctx)
 	if err != nil {
@@ -84,15 +85,15 @@ func startWithResync[E any](
 	exited := make(chan error, 1)
 	go func() {
 		defer close(exited)
-		exited <- runWithResync(ctx, loggerOrDiscard(logger), label, sess, open, out)
+		exited <- runWithResync(ctx, loggerOrDiscard(logger), label, sess, open, deliver)
 	}()
 	return snapshot, exited, nil
 }
 
 // runWithResync runs cur's live loop and, on a recoverable failure,
 // tears down the dead subscription, waits with capped backoff, opens a
-// fresh subscription and snapshot via open, delivers the reconciled
-// snapshot events to out, and resumes. Cancellation and non-recoverable
+// fresh subscription and snapshot via open, hands the reconciled
+// snapshot events to deliver, and resumes. Cancellation and non-recoverable
 // errors stop the loop cleanly with no open subscription left behind.
 func runWithResync[E any](
 	ctx context.Context,
@@ -100,7 +101,7 @@ func runWithResync[E any](
 	label string,
 	cur session,
 	open func(context.Context) (session, []E, error),
-	out chan<- E,
+	deliver func(context.Context, []E) error,
 ) error {
 	backoff := defaultResyncBackoff
 	delay := backoff.min
@@ -139,7 +140,7 @@ func runWithResync[E any](
 				loggedErr = err
 				continue
 			}
-			if err := emitEvents(ctx, out, events); err != nil {
+			if err := deliver(ctx, events); err != nil {
 				next.stop()
 				return err
 			}
@@ -152,18 +153,41 @@ func runWithResync[E any](
 	}
 }
 
-// emitEvents forwards a Resync snapshot's events onto out, stopping
-// promptly if ctx is cancelled.
-func emitEvents[E any](ctx context.Context, out chan<- E, events []E) error {
+// emitEach returns a deliver function that forwards a Resync's events
+// onto out one at a time, stopping promptly if ctx is cancelled.
+func emitEach[E any](out chan<- E) func(context.Context, []E) error {
+	return func(ctx context.Context, events []E) error {
+		for _, ev := range events {
+			if err := send(ctx, out, ev); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+}
+
+// emitBatch returns a deliver function that forwards a Resync's events
+// onto out as one batch, so the consumer can fold all of them before it
+// acts on any. A Resync that changed nothing sends nothing.
+func emitBatch[E any](out chan<- []E) func(context.Context, []E) error {
+	return func(ctx context.Context, events []E) error {
+		if len(events) == 0 {
+			return ctx.Err()
+		}
+		return send(ctx, out, events)
+	}
+}
+
+// send delivers v onto out unless ctx is cancelled first. A ctx that is
+// already cancelled sends nothing, even when out has room.
+func send[T any](ctx context.Context, out chan<- T, v T) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, ev := range events {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case out <- ev:
-		}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case out <- v:
+		return nil
 	}
-	return nil
 }

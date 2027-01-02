@@ -82,7 +82,7 @@ func (s *RouteSubscriber) StartWith(ctx context.Context, subscribe routeSubscrib
 	open := func(ctx context.Context) (session, []RouteEvent, error) {
 		return s.open(ctx, subscribe, listFn, known, out)
 	}
-	return startWithResync(ctx, s.Logger, "route", open, out)
+	return startWithResync(ctx, s.Logger, "route", open, emitEach(out))
 }
 
 // open subscribes to route notifications before reading a fresh v4+v6

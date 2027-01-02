@@ -202,7 +202,7 @@ func TestHandleUpdateNilInterfaceSetMatchesAll(t *testing.T) {
 func TestRunLoopForwardsEvent(t *testing.T) {
 	t.Parallel()
 	updates := make(chan netlink.LinkUpdate, 1)
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -217,9 +217,9 @@ func TestRunLoopForwardsEvent(t *testing.T) {
 	}()
 
 	select {
-	case ev := <-out:
-		if ev.Name != "eth0" || ev.Carrier != CarrierUp {
-			t.Errorf("event = %+v, want eth0/up", ev)
+	case batch := <-out:
+		if got := linkEventStrings(batch); !slices.Equal(got, []string{"eth0 up/up"}) {
+			t.Errorf("batch = %v, want [eth0 up/up]", got)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for runLoop to forward event")
@@ -237,7 +237,7 @@ func TestRunLoopReturnsOnUpdatesClosed(t *testing.T) {
 	// errSubscriptionClosed sentinel so StartWith can translate it
 	// into the ErrorCallback's captured cause.
 	updates := make(chan netlink.LinkUpdate)
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	close(updates)
 
 	err := (&LinkSubscriber{}).runLoop(context.Background(), updates, unexpectedLinkByName(t), map[string]LinkState{}, out)
@@ -249,7 +249,7 @@ func TestRunLoopReturnsOnUpdatesClosed(t *testing.T) {
 func TestRunLoopCancelsBetweenUpdates(t *testing.T) {
 	t.Parallel()
 	updates := make(chan netlink.LinkUpdate)
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -267,7 +267,7 @@ func TestRunLoopSkipsUnwatchedWithoutReading(t *testing.T) {
 	updates <- mkUpdate("wwan0", unix.IFF_LOWER_UP, netlink.OperUp)
 	close(updates)
 	s := &LinkSubscriber{Interfaces: map[string]struct{}{"eth0": {}}}
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 
 	err := s.runLoop(context.Background(), updates, unexpectedLinkByName(t), map[string]LinkState{}, out)
 	if !errors.Is(err, errSubscriptionClosed) {
@@ -291,7 +291,7 @@ func TestLinkSubscriberStartWrapsSubscribeError(t *testing.T) {
 		t.Error("LinkList called after subscribe failed")
 		return nil, nil
 	}
-	_, exited, err := (&LinkSubscriber{}).StartWith(context.Background(), subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+	_, exited, err := (&LinkSubscriber{}).StartWith(context.Background(), subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 	if !errors.Is(err, want) || exited != nil {
 		t.Fatalf("Start = %v, %v; want no worker and subscribe-error chained via %%w", exited, err)
 	}
@@ -323,7 +323,7 @@ func TestLinkSubscriberStartWiresSubscribeToRunLoop(t *testing.T) {
 	getFn := func(string) (netlink.Link, error) {
 		return mkLink("eth0", unix.IFF_LOWER_UP, netlink.OperUp), nil
 	}
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -332,9 +332,9 @@ func TestLinkSubscriberStartWiresSubscribeToRunLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case ev := <-out:
-		if ev.Name != "eth0" || ev.Carrier != CarrierUp {
-			t.Errorf("event = %+v, want eth0/up", ev)
+	case batch := <-out:
+		if got := linkEventStrings(batch); !slices.Equal(got, []string{"eth0 up/up"}) {
+			t.Errorf("batch = %v, want [eth0 up/up]", got)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no LinkEvent within 1s; subscribe→runLoop wiring broken")
@@ -377,7 +377,7 @@ func TestLinkSubscriberStartSurfacesErrorCallbackCause(t *testing.T) {
 			return nil
 		}
 		s := &LinkSubscriber{Logger: logger}
-		_, exited, err := s.StartWith(ctx, subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+		_, exited, err := s.StartWith(ctx, subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -509,7 +509,7 @@ func TestLinkSubscriberStartCapturesCarrierDuringSnapshot(t *testing.T) {
 	}
 	getFn := func(string) (netlink.Link, error) { return current, nil }
 	s := &LinkSubscriber{Interfaces: map[string]struct{}{"wan1": {}}}
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	snapshot, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
 	if err != nil {
 		t.Fatal(err)
@@ -526,9 +526,9 @@ func TestLinkSubscriberStartCapturesCarrierDuringSnapshot(t *testing.T) {
 		t.Errorf("snapshot = %+v, want wan1/down", snapshot)
 	}
 	select {
-	case ev := <-out:
-		if ev.Name != "wan1" || ev.Carrier != CarrierUp {
-			t.Errorf("event = %+v, want wan1/up", ev)
+	case batch := <-out:
+		if got := linkEventStrings(batch); !slices.Equal(got, []string{"wan1 up/up"}) {
+			t.Errorf("batch = %v, want [wan1 up/up]", got)
 		}
 	case <-ctx.Done():
 		t.Fatal("no wan1/up event: carrier change during subscriber startup was missed")
@@ -643,7 +643,7 @@ func TestLinkSubscriberStartReconcilesQueuedChanges(t *testing.T) {
 					return nil, netlink.LinkNotFoundError{}
 				}
 				s := &LinkSubscriber{Interfaces: map[string]struct{}{"wan0": {}, "wan1": {}}}
-				out := make(chan LinkEvent, len(tc.queued))
+				out := make(chan []LinkEvent, len(tc.queued))
 				snapshot, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
 				if err != nil {
 					t.Fatal(err)
@@ -658,7 +658,7 @@ func TestLinkSubscriberStartReconcilesQueuedChanges(t *testing.T) {
 				}
 				var live []LinkEvent
 				for len(out) > 0 {
-					live = append(live, <-out)
+					live = append(live, <-out...)
 				}
 				if got := linkEventStrings(live); !slices.Equal(got, tc.wantLive) {
 					t.Errorf("live events = %v, want %v", got, tc.wantLive)
@@ -696,7 +696,7 @@ func TestLinkSubscriberStartReturnsSnapshotLargerThanOut(t *testing.T) {
 	listFn := func() ([]netlink.Link, error) { return links, nil }
 	started := make(chan []LinkEvent, 1)
 	go func() {
-		snapshot, _, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent))
+		snapshot, _, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent))
 		if err != nil {
 			t.Error(err)
 		}
@@ -722,7 +722,7 @@ func TestLinkSubscriberStartClosesSubscriptionOnSnapshotFailure(t *testing.T) {
 		return nil
 	}
 	listFn := func() ([]netlink.Link, error) { return nil, want }
-	_, exited, err := (&LinkSubscriber{}).StartWith(context.Background(), subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+	_, exited, err := (&LinkSubscriber{}).StartWith(context.Background(), subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 	if !errors.Is(err, want) || exited != nil {
 		t.Fatalf("Start = %v, %v; want no worker and wrapped snapshot failure", exited, err)
 	}
@@ -756,7 +756,7 @@ func TestLinkSubscriberStartCancelsBlockedDelivery(t *testing.T) {
 				return nil, nil
 			}
 			getFn := func(string) (netlink.Link, error) { return link, nil }
-			out := make(chan LinkEvent) // No consumer: every event send blocks.
+			out := make(chan []LinkEvent) // No consumer: every event send blocks.
 			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, getFn, out)
 			if phase == "snapshot" {
 				if !errors.Is(err, context.Canceled) || exited != nil {
@@ -828,7 +828,7 @@ func TestLinkSubscriberStartSnapshotFailureUnblocksReceiver(t *testing.T) {
 				}
 				return nil, want
 			}
-			_, _, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent))
+			_, _, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent))
 			if !errors.Is(err, want) {
 				t.Fatalf("Start = %v, want %v", err, want)
 			}
@@ -868,7 +868,7 @@ func TestLinkSubscriberReadFailureUnblocksReceiver(t *testing.T) {
 		return nil
 	}
 	getFn := func(string) (netlink.Link, error) { return nil, want }
-	out := make(chan LinkEvent, 1)
+	out := make(chan []LinkEvent, 1)
 	_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, emptyLinkList, getFn, out)
 	if err != nil {
 		t.Fatal(err)

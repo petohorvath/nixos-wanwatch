@@ -108,7 +108,7 @@ func TestLinkSubscriberResyncsAfterClosedSubscription(t *testing.T) {
 			Interfaces: map[string]struct{}{"eth0": {}, "wwan0": {}, "wg0": {}, "eth1": {}},
 			Logger:     logger,
 		}
-		out := make(chan LinkEvent, 8)
+		out := make(chan []LinkEvent, 8)
 		snapshot, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
 		if err != nil {
 			t.Fatalf("StartWith = %v", err)
@@ -146,10 +146,12 @@ func TestLinkSubscriberResyncsAfterClosedSubscription(t *testing.T) {
 			t.Errorf("call order = %v, want %v (must subscribe before snapshot on reopen)", order, wantOrder)
 		}
 
-		var resynced []LinkEvent
-		for len(out) > 0 {
-			resynced = append(resynced, <-out)
+		// The daemon folds a batch before it recomputes any Group, so the
+		// Resync must arrive as one batch.
+		if n := len(out); n != 1 {
+			t.Fatalf("resync sent %d batches, want 1", n)
 		}
+		resynced := <-out
 		wantResync := []string{"wwan0 down/down", "eth1 up/up", "wg0 down/notpresent"}
 		if got := linkEventStrings(resynced); !slices.Equal(got, wantResync) {
 			t.Errorf("resync events = %v, want %v", got, wantResync)
@@ -162,8 +164,8 @@ func TestLinkSubscriberResyncsAfterClosedSubscription(t *testing.T) {
 		secondCh <- mkUpdate("eth0", 0, netlink.OperDown)
 		synctest.Wait()
 		select {
-		case ev := <-out:
-			if got := linkEventStrings([]LinkEvent{ev}); !slices.Equal(got, []string{"eth0 down/down"}) {
+		case batch := <-out:
+			if got := linkEventStrings(batch); !slices.Equal(got, []string{"eth0 down/down"}) {
 				t.Errorf("post-resync live event = %v, want [eth0 down/down]", got)
 			}
 		default:
@@ -516,7 +518,7 @@ func TestResyncBackoffDoublesCapsAndResets(t *testing.T) {
 
 		t0 := time.Now()
 		s := &LinkSubscriber{Logger: logger}
-		_, exited, err := s.StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+		_, exited, err := s.StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 		if err != nil {
 			t.Fatalf("StartWith = %v", err)
 		}
@@ -603,7 +605,7 @@ func TestResyncStopsOnNonRecoverableErrors(t *testing.T) {
 			return nil
 		}
 		listFn := func() ([]netlink.Link, error) { return nil, netlink.ErrDumpInterrupted }
-		_, exited, err := (&LinkSubscriber{}).StartWith(t.Context(), subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+		_, exited, err := (&LinkSubscriber{}).StartWith(t.Context(), subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 		if !errors.Is(err, netlink.ErrDumpInterrupted) || exited != nil {
 			t.Fatalf("StartWith = (%v, %v), want ErrDumpInterrupted and nil exited", exited, err)
 		}
@@ -673,7 +675,7 @@ func TestResyncStopsOnNonRecoverableErrors(t *testing.T) {
 				getFn := func(string) (netlink.Link, error) {
 					return nil, unix.EPERM
 				}
-				_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, getFn, make(chan LinkEvent, 1))
+				_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, getFn, make(chan []LinkEvent, 1))
 				if err != nil {
 					t.Fatalf("StartWith = %v", err)
 				}
@@ -802,7 +804,7 @@ func TestLinkSubscriberResyncsAfterExhaustedDumpRetry(t *testing.T) {
 			return nil, netlink.ErrDumpInterrupted
 		}
 		s := &LinkSubscriber{Interfaces: map[string]struct{}{"eth0": {}}, Logger: logger}
-		out := make(chan LinkEvent, 4)
+		out := make(chan []LinkEvent, 4)
 		_, exited, err := s.StartWith(ctx, subscribe, listFn, getFn, out)
 		if err != nil {
 			t.Fatalf("StartWith = %v", err)
@@ -816,8 +818,8 @@ func TestLinkSubscriberResyncsAfterExhaustedDumpRetry(t *testing.T) {
 			t.Fatal("first subscription not closed after exhausted LinkByName dump retry")
 		}
 		select {
-		case ev := <-out:
-			if got := linkEventStrings([]LinkEvent{ev}); !slices.Equal(got, []string{"eth0 down/down"}) {
+		case batch := <-out:
+			if got := linkEventStrings(batch); !slices.Equal(got, []string{"eth0 down/down"}) {
 				t.Errorf("resync event = %v, want [eth0 down/down]", got)
 			}
 		default:
@@ -953,7 +955,7 @@ func TestResyncCancellationCleansUp(t *testing.T) {
 				closeWithOverrun(ch, opts.ErrorCallback)
 				return nil
 			}
-			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, emptyLinkList, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1000,7 +1002,7 @@ func TestResyncCancellationCleansUp(t *testing.T) {
 				}
 				return nil, nil
 			}
-			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan LinkEvent, 1))
+			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), make(chan []LinkEvent, 1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1044,7 +1046,7 @@ func TestResyncCancellationCleansUp(t *testing.T) {
 				}
 				return nil, nil
 			}
-			out := make(chan LinkEvent) // unbuffered, no consumer: emit blocks
+			out := make(chan []LinkEvent) // unbuffered, no consumer: emit blocks
 			_, exited, err := (&LinkSubscriber{}).StartWith(ctx, subscribe, listFn, unexpectedLinkByName(t), out)
 			if err != nil {
 				t.Fatal(err)
@@ -1063,16 +1065,24 @@ func TestResyncCancellationCleansUp(t *testing.T) {
 		})
 	})
 
-	t.Run("emitEvents honors already-cancelled context", func(t *testing.T) {
+	t.Run("on an already-cancelled context", func(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		out := make(chan LinkEvent, 1)
-		if err := emitEvents(ctx, out, []LinkEvent{{Name: "eth0"}}); !errors.Is(err, context.Canceled) {
-			t.Errorf("emitEvents = %v, want context.Canceled", err)
+		links := make(chan []LinkEvent, 1)
+		routes := make(chan RouteEvent, 1)
+		for name, err := range map[string]error{
+			"emitBatch":       emitBatch(links)(ctx, []LinkEvent{{Name: "eth0"}}),
+			"emitBatch empty": emitBatch(links)(ctx, nil),
+			"emitEach":        emitEach(routes)(ctx, []RouteEvent{{Iface: "eth0"}}),
+			"emitEach empty":  emitEach(routes)(ctx, nil),
+		} {
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("%s = %v, want context.Canceled", name, err)
+			}
 		}
-		if len(out) != 0 {
-			t.Error("emitEvents sent an event on an already-cancelled context")
+		if len(links)+len(routes) != 0 {
+			t.Error("sent events on an already-cancelled context")
 		}
 	})
 }

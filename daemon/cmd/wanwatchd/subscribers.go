@@ -11,7 +11,7 @@ import (
 
 // startLinkSubscriber opens an rtnetlink subscription filtered to the
 // daemon's WAN interfaces and returns the startup link snapshot and
-// the LinkEvent channel. After startup, the subscriber recovers from
+// the channel of LinkEvent batches. After startup, the subscriber recovers from
 // transient failures via Resync (reopening with capped backoff and
 // reconciling from a fresh snapshot). An unrecoverable exit while ctx
 // is live calls `cancel` with the cause, taking the daemon down for a
@@ -21,10 +21,10 @@ import (
 // snapshot, so a carrier change during startup cannot be missed, and
 // the channel carries only changes since the snapshot — see
 // rtnl.LinkSubscriber.Start.
-func startLinkSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cfg *config.Config, logger *slog.Logger) ([]rtnl.LinkEvent, <-chan rtnl.LinkEvent, error) {
+func startLinkSubscriber(ctx context.Context, cancel context.CancelCauseFunc, cfg *config.Config, logger *slog.Logger) ([]rtnl.LinkEvent, <-chan []rtnl.LinkEvent, error) {
 	watched := watchedInterfaces(cfg)
 	s := &rtnl.LinkSubscriber{Interfaces: watched, Logger: logger}
-	events := make(chan rtnl.LinkEvent, 64)
+	events := make(chan []rtnl.LinkEvent, 64)
 	snapshot, exited, err := s.Start(ctx, events)
 	if err != nil {
 		return nil, nil, fmt.Errorf("rtnl link subscriber start: %w", err)

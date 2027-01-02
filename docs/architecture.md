@@ -100,7 +100,7 @@ for {
     select {
     case <-ctx.Done():           return
     case r := <-probeResults:    d.handleProbeResult(ctx, r)
-    case e := <-linkEvents:      d.handleLinkEvent(ctx, e)
+    case es := <-linkEvents:     d.handleLinkEvents(ctx, es)
     case e := <-routeEvents:     d.handleRouteEvent(ctx, e)
     }
 }
@@ -129,7 +129,7 @@ RouteEvent → Gateway cache → Group.RouteObserved ─────┘        �
                                                conntrack → State → Hook
 ```
 
-Link monitoring opens the live link subscription before listing existing links, so a carrier change during startup cannot fall between the snapshot and the subscription. The subscriber returns the snapshot rather than queuing it, so its channel carries only later changes. Each notification on a watched interface triggers a fresh read of that link, and the subscriber emits a LinkEvent only when the carrier or operstate differs from the last one it emitted. Buffered history therefore cannot replay a stale carrier loss into Selection. The kernel interrupts a dump when its table changes mid-dump. The subscriber then discards the partial dump and dumps again, up to four attempts in all. A startup failure or an unrecoverable error (such as `EPERM`) stops the daemon so that systemd restarts it; after startup, a closed subscription, a dump interrupted on all four attempts, or a transient OS resource error triggers a Resync that reopens the subscription with capped backoff before taking a fresh snapshot and emits removed state (`carrier=down, operstate=notpresent`) for links that disappeared while down ([ADR-0019](./adr/0019-resync-rtnetlink-subscribers.md)).
+Link monitoring opens the live link subscription before listing existing links, so a carrier change during startup cannot fall between the snapshot and the subscription. The subscriber returns the snapshot rather than queuing it, so its channel carries only later changes. Each notification on a watched interface triggers a fresh read of that link, and the subscriber emits a LinkEvent only when the carrier or operstate differs from the last one it emitted. Buffered history therefore cannot replay a stale carrier loss into Selection. The kernel interrupts a dump when its table changes mid-dump. The subscriber then discards the partial dump and dumps again, up to four attempts in all. A startup failure or an unrecoverable error (such as `EPERM`) stops the daemon so that systemd restarts it; after startup, a closed subscription, a dump interrupted on all four attempts, or a transient OS resource error triggers a Resync that reopens the subscription with capped backoff before taking a fresh snapshot and emits removed state (`carrier=down, operstate=notpresent`) for links that disappeared while down ([ADR-0019](./adr/0019-resync-rtnetlink-subscribers.md)). Each live change reaches the event loop as a batch of one LinkEvent, and a Resync as one batch of all its LinkEvents. The daemon folds a whole batch into Health before it recomputes any Group, so a Resync never switches a Group onto a WAN that the same Resync reports down.
 
 The health package owns WAN Health: threshold verdicts, Hysteresis, the cold-start gate, the Family policy, carrier and operstate, and the `wan_*` and `probe_*` gauges. It folds a LinkEvent into every WAN on the interface before reporting any of them, and returns a `Change` naming the WANs whose Health flipped and whether State must be republished. The daemon recomputes the Groups of each flipped WAN and republishes State on request.
 

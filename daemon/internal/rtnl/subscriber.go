@@ -80,6 +80,10 @@ func translateSubClose(err error, subErr *atomic.Pointer[error], label string) e
 // would show the selector a transient flap. Both phases share one
 // state map, so out carries only changes since the snapshot.
 //
+// out carries batches: one event per live change, and every event of a
+// Resync together. A consumer that folds a whole batch before acting
+// never acts on one link's change while another link's view is stale.
+//
 // Returning the snapshot rather than queuing it lets the caller fold
 // every WAN's carrier and operstate before its event loop starts, and
 // keeps a large dump from blocking on out before anything reads it.
@@ -89,7 +93,7 @@ func translateSubClose(err error, subErr *atomic.Pointer[error], label string) e
 // removed) instead of exiting. The returned channel receives one
 // terminal error and closes when ctx is cancelled or an unrecoverable
 // error occurs. Start does not close out.
-func (s *LinkSubscriber) Start(ctx context.Context, out chan<- LinkEvent) ([]LinkEvent, <-chan error, error) {
+func (s *LinkSubscriber) Start(ctx context.Context, out chan<- []LinkEvent) ([]LinkEvent, <-chan error, error) {
 	return s.StartWith(ctx, netlink.LinkSubscribeWithOptions, netlink.LinkList, netlink.LinkByName, out)
 }
 
@@ -97,18 +101,18 @@ func (s *LinkSubscriber) Start(ctx context.Context, out chan<- LinkEvent) ([]Lin
 // subscription must close its update channel when done closes, just
 // like LinkSubscribeWithOptions, and getFn must report a missing
 // link with netlink.LinkNotFoundError, just like LinkByName.
-func (s *LinkSubscriber) StartWith(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, out chan<- LinkEvent) ([]LinkEvent, <-chan error, error) {
+func (s *LinkSubscriber) StartWith(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, out chan<- []LinkEvent) ([]LinkEvent, <-chan error, error) {
 	state := make(map[string]LinkState)
 	open := func(ctx context.Context) (session, []LinkEvent, error) {
 		return s.open(ctx, subscribe, listFn, getFn, state, out)
 	}
-	return startWithResync(ctx, s.Logger, "link", open, out)
+	return startWithResync(ctx, s.Logger, "link", open, emitBatch(out))
 }
 
 // open subscribes to RTNLGRP_LINK before reading a fresh link snapshot
 // into state, so no carrier change falls between the two. On failure or
 // cancellation it closes and drains the subscription before returning.
-func (s *LinkSubscriber) open(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, state map[string]LinkState, out chan<- LinkEvent) (session, []LinkEvent, error) {
+func (s *LinkSubscriber) open(ctx context.Context, subscribe linkSubscribeFn, listFn linkListFn, getFn linkByNameFn, state map[string]LinkState, out chan<- []LinkEvent) (session, []LinkEvent, error) {
 	updates := make(chan netlink.LinkUpdate, updateChanBuffer)
 	done := make(chan struct{})
 	// subErr captures the netlink library's fatal error from its
@@ -195,9 +199,9 @@ func (s *LinkSubscriber) readSnapshot(ctx context.Context, listFn linkListFn, st
 
 // runLoop treats each update on a watched interface as an
 // invalidation, reads that link's current state, and queues a
-// LinkEvent when it differs from state. It exits on cancellation, a
+// one-event batch when it differs from state. It exits on cancellation, a
 // failed link read, or subscription closure.
-func (s *LinkSubscriber) runLoop(ctx context.Context, updates <-chan netlink.LinkUpdate, getFn linkByNameFn, state map[string]LinkState, out chan<- LinkEvent) error {
+func (s *LinkSubscriber) runLoop(ctx context.Context, updates <-chan netlink.LinkUpdate, getFn linkByNameFn, state map[string]LinkState, out chan<- []LinkEvent) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -219,7 +223,7 @@ func (s *LinkSubscriber) runLoop(ctx context.Context, updates <-chan netlink.Lin
 				continue
 			}
 			select {
-			case out <- ev:
+			case out <- []LinkEvent{ev}:
 			case <-ctx.Done():
 				return ctx.Err()
 			}

@@ -43,7 +43,7 @@ type harness struct {
 	cancel context.CancelFunc
 
 	probes     chan probe.ProbeResult
-	links      chan rtnl.LinkEvent
+	links      chan []rtnl.LinkEvent
 	routes     chan rtnl.RouteEvent
 	challenges chan watchdogChallenge
 	done       chan struct{} // closed when serve returns; nil before Start
@@ -84,7 +84,7 @@ func buildHarness(tb testing.TB, cfg *config.Config, hooks func(*harness, *slog.
 		logs:       &logBuffer{},
 		statePath:  cfg.Global.StatePath,
 		probes:     make(chan probe.ProbeResult),
-		links:      make(chan rtnl.LinkEvent),
+		links:      make(chan []rtnl.LinkEvent),
 		routes:     make(chan rtnl.RouteEvent),
 		challenges: make(chan watchdogChallenge),
 	}
@@ -135,10 +135,11 @@ func (h *harness) Probe(r probe.ProbeResult) {
 	h.barrier()
 }
 
-// Link delivers one LinkEvent and waits until its handler finished.
-func (h *harness) Link(e rtnl.LinkEvent) {
+// Link delivers events as one batch and waits until its handler
+// finished.
+func (h *harness) Link(events ...rtnl.LinkEvent) {
 	h.tb.Helper()
-	send(h, h.links, e)
+	send(h, h.links, events)
 	h.barrier()
 }
 
