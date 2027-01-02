@@ -11,6 +11,10 @@ All notable changes to `nixos-wanwatch` are recorded here. Format follows [Keep 
 - Document that a Group provides failover, not confinement: when a Group's routing table has no route for a packet's Family, marked traffic falls through to the main table, so operators who need confinement must drop marked traffic leaving outside the Group in the firewall ([Failover, not confinement](./README.md#failover-not-confinement)).
 - Add resource limits to the Unix-socket metrics server in `wanwatchd`: cap simultaneous open connections at 16 and concurrent scrapes at 4, and enforce request header (5 s), request read (10 s), scrape handler (5 s), response write (10 s), and idle keep-alive (60 s) timeouts.
 
+### Security
+
+- Enforce stricter ICMP and ICMPv6 echo reply validation in `wanwatchd`: each echo request carries a fresh 16-byte `crypto/rand` nonce, and a reply counts as a successful Sample only when its identifier, sequence number, source IP, and payload match an in-flight request for that Target. Non-matching replies are ignored without removing the pending entry.
+
 ## [0.1.0] - 2026-10-31
 
 The first release: multi-WAN monitoring and single-active failover for NixOS.

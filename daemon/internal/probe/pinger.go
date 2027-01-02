@@ -2,6 +2,8 @@ package probe
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,9 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// nonceSize is the length in bytes of the random per-request echo payload.
+const nonceSize = 16
 
 // pingConn is the subset of *icmp.PacketConn the Pinger needs.
 // Defined here so tests can substitute an in-memory fake without
@@ -37,6 +42,17 @@ type Pinger struct {
 	Timeout    time.Duration
 	WindowSize int
 	Logger     *slog.Logger // nil is normalized to a discard logger
+
+	// randReader supplies echo-request nonces; nil defaults to
+	// crypto/rand.Reader. Unexported so only tests substitute it.
+	randReader io.Reader
+}
+
+func (p *Pinger) randSource() io.Reader {
+	if p.randReader != nil {
+		return p.randReader
+	}
+	return rand.Reader
 }
 
 // Run probes until ctx is cancelled or a fatal error occurs.
@@ -93,7 +109,11 @@ func (p *Pinger) run(ctx context.Context, sock *socket, out chan<- ProbeResult) 
 				}
 			} else {
 				var sendFailed bool
-				seq, sendFailed = p.cycle(ctx, sock.conn, addrs, windows, buf, seq)
+				var err error
+				seq, sendFailed, err = p.cycle(ctx, sock.conn, addrs, windows, buf, seq)
+				if err != nil {
+					return err
+				}
 				if sendFailed {
 					sock.recheck()
 				}
@@ -116,18 +136,36 @@ func (p *Pinger) run(ctx context.Context, sock *socket, out chan<- ProbeResult) 
 // cycle issues one echo per target, drains replies until the cycle
 // timeout fires (or ctx is cancelled), then pushes a Sample (with
 // measured RTT, or Lost) into each target's window. Returns the
-// next sequence to use, and whether any send failed.
-func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]net.Addr, windows map[string]*WindowStats, buf []byte, seq uint16) (uint16, bool) {
+// next sequence to use, whether any send failed, and any fatal
+// nonce-generation error (in which case no echo is sent and no
+// window is updated).
+func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]*net.IPAddr, windows map[string]*WindowStats, buf []byte, seq uint16) (uint16, bool, error) {
+	nonces := make([][nonceSize]byte, len(p.Targets))
+	src := p.randSource()
+	for i := range nonces {
+		if _, err := io.ReadFull(src, nonces[i][:]); err != nil {
+			return seq, false, fmt.Errorf("probe: generate nonce: %w", err)
+		}
+	}
+
 	type pending struct {
 		target string
+		ip     net.IP
+		nonce  [nonceSize]byte
 		sent   time.Time
 	}
 	inflight := make(map[uint16]pending, len(p.Targets))
 	var sendFailed bool
-	for _, target := range p.Targets {
-		req := EchoRequestBytes(p.Family, p.Ident, seq, nil)
-		if _, err := conn.WriteTo(req, addrs[target]); err == nil {
-			inflight[seq] = pending{target: target, sent: time.Now()}
+	for i, target := range p.Targets {
+		req := EchoRequestBytes(p.Family, p.Ident, seq, nonces[i][:])
+		addr := addrs[target]
+		if _, err := conn.WriteTo(req, addr); err == nil {
+			inflight[seq] = pending{
+				target: target,
+				ip:     addr.IP,
+				nonce:  nonces[i],
+				sent:   time.Now(),
+			}
 		} else {
 			// Send failed — record loss directly (no reply can come)
 			// and log it: a persistently broken socket (ENETDOWN,
@@ -151,7 +189,7 @@ func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]net.
 	// ends it.
 	if ctx.Err() != nil {
 		recordLoss()
-		return seq, sendFailed
+		return seq, sendFailed, nil
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(p.Timeout))
@@ -164,7 +202,7 @@ func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]net.
 	})
 	defer stop()
 	for len(inflight) > 0 {
-		n, _, err := conn.ReadFrom(buf)
+		n, from, err := conn.ReadFrom(buf)
 		if err != nil {
 			// os.ErrDeadlineExceeded ends the cycle normally — the
 			// per-cycle deadline, or the cancellation's deadline pull.
@@ -175,12 +213,18 @@ func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]net.
 			}
 			break
 		}
-		ident, replySeq, perr := ParseEchoReply(p.Family, buf[:n])
+		ident, replySeq, payload, perr := ParseEchoReply(p.Family, buf[:n])
 		if perr != nil || ident != p.Ident {
 			continue
 		}
 		entry, known := inflight[replySeq]
 		if !known {
+			continue
+		}
+		if !sameSourceIP(from, entry.ip) {
+			continue
+		}
+		if subtle.ConstantTimeCompare(payload, entry.nonce[:]) != 1 {
 			continue
 		}
 		delete(inflight, replySeq)
@@ -189,14 +233,23 @@ func (p *Pinger) cycle(ctx context.Context, conn pingConn, addrs map[string]net.
 		windows[entry.target].Push(Sample{RTTMicros: rttMicros})
 	}
 	recordLoss()
-	return seq, sendFailed
+	return seq, sendFailed, nil
+}
+
+// sameSourceIP reports whether from is a *net.IPAddr whose IP equals want.
+func sameSourceIP(from net.Addr, want net.IP) bool {
+	ipAddr, ok := from.(*net.IPAddr)
+	if !ok || ipAddr == nil {
+		return false
+	}
+	return ipAddr.IP.Equal(want)
 }
 
 // resolveTargets parses each Target string as an IP literal in the
-// Pinger's family. Done once at Run startup so the per-cycle path
-// is allocation-free.
-func (p *Pinger) resolveTargets() (map[string]net.Addr, error) {
-	out := make(map[string]net.Addr, len(p.Targets))
+// Pinger's family. Done once at Run startup so invalid Targets fail
+// before the first cycle.
+func (p *Pinger) resolveTargets() (map[string]*net.IPAddr, error) {
+	out := make(map[string]*net.IPAddr, len(p.Targets))
 	for _, t := range p.Targets {
 		ip := net.ParseIP(t)
 		if ip == nil {

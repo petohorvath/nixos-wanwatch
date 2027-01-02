@@ -75,12 +75,12 @@ const (
 // passed to a packet conn's WriteTo. ident is the 16-bit identifier
 // (one allocation per (WAN, family) — see docs/specs/probe-algorithm.md internal/probe);
 // seq is the per-socket monotonic sequence number, modulo 2^16.
-// payload is appended after the 8-byte header — zero-length payload
-// is fine but a few bytes help with debugging in tcpdump traces.
+// payload is appended after the 8-byte header; Pinger carries a
+// per-request random nonce here to validate replies.
 //
-// For FamilyV4 the IPv4 checksum is computed and inserted here.
-// For FamilyV6 the kernel computes the checksum on transmit, so
-// the checksum field is left zero.
+// For FamilyV4 the IPv4 checksum is computed over the header and
+// payload and inserted here. For FamilyV6 the kernel computes the
+// checksum on transmit, so the checksum field is left zero.
 func EchoRequestBytes(family Family, ident, seq uint16, payload []byte) []byte {
 	msgType := byte(icmpv4EchoRequest)
 	if family == FamilyV6 {
@@ -111,26 +111,30 @@ var (
 )
 
 // ParseEchoReply parses an ICMP/ICMPv6 echo reply and returns the
-// identifier and sequence number it carried. Returns ErrReplyTooShort
-// or ErrUnexpectedType (wrapped) on a malformed or wrong-type message.
+// identifier, sequence number, and payload it carried. The returned
+// payload aliases data[8:], so callers that reuse the receive buffer
+// must inspect or copy it before the next read. Returns
+// ErrReplyTooShort or ErrUnexpectedType (wrapped) on a malformed or
+// wrong-type message.
 //
 // The caller is responsible for matching ident against its allocated
-// (WAN, family) identifier and seq against its outstanding-probe map.
-// ParseEchoReply does not perform the match — it just decodes.
-func ParseEchoReply(family Family, data []byte) (ident, seq uint16, err error) {
+// (WAN, family) identifier, seq against its outstanding-probe map,
+// source IP against the Target, and payload against the request's
+// nonce. ParseEchoReply does not perform the match — it just decodes.
+func ParseEchoReply(family Family, data []byte) (ident, seq uint16, payload []byte, err error) {
 	if len(data) < 8 {
-		return 0, 0, fmt.Errorf("%w: %d bytes (need 8)", ErrReplyTooShort, len(data))
+		return 0, 0, nil, fmt.Errorf("%w: %d bytes (need 8)", ErrReplyTooShort, len(data))
 	}
 	expected := byte(icmpv4EchoReply)
 	if family == FamilyV6 {
 		expected = icmpv6EchoReply
 	}
 	if data[0] != expected {
-		return 0, 0, fmt.Errorf("%w: got %d, want %d", ErrUnexpectedType, data[0], expected)
+		return 0, 0, nil, fmt.Errorf("%w: got %d, want %d", ErrUnexpectedType, data[0], expected)
 	}
 	ident = binary.BigEndian.Uint16(data[4:6])
 	seq = binary.BigEndian.Uint16(data[6:8])
-	return ident, seq, nil
+	return ident, seq, data[8:], nil
 }
 
 // internetChecksum computes the Internet checksum (RFC 1071) over b.

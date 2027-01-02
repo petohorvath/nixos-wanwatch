@@ -1,7 +1,9 @@
 package probe
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -15,23 +17,34 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// fakeReply pairs an ICMP packet with the peer address ReadFrom returns.
+type fakeReply struct {
+	from net.Addr
+	data []byte
+}
+
 // fakeConn is an in-memory pingConn. WriteTo records the outgoing
-// bytes and, with echo set, queues the matching reply; ReadFrom
-// drains the reply queue. Read deadlines behave as on a real
-// socket: a passed deadline fails ReadFrom even with a reply
-// queued, ReadFrom with no reply queued blocks until the deadline,
-// and a deadline moved while ReadFrom blocks takes effect at once.
+// bytes and, with echo set, queues the matching reply (echoing the
+// request payload from the destination address, as a real kernel
+// does); ReadFrom drains the reply queue. Read deadlines behave as
+// on a real socket: a passed deadline fails ReadFrom even with a
+// reply queued, ReadFrom with no reply queued blocks until the
+// deadline, and a deadline moved while ReadFrom blocks takes effect
+// at once.
 type fakeConn struct {
 	mu       sync.Mutex
 	sent     [][]byte
-	replies  [][]byte
+	replies  []fakeReply
 	echo     bool  // if set, WriteTo queues the echo reply for each request
 	writeErr error // if set, WriteTo returns it
 	// writeErrTo, if set, fails WriteTo to the listed addresses only.
 	writeErrTo map[string]error
-	readErr    error // if set, ReadFrom returns it instead of draining replies
-	deadline   time.Time
-	moved      chan struct{} // closed and replaced by each SetReadDeadline
+	// onWrite, if set, runs for each successful WriteTo and appends
+	// any returned replies to the queue.
+	onWrite  func(b []byte, dst net.Addr) []fakeReply
+	readErr  error // if set, ReadFrom returns it instead of draining replies
+	deadline time.Time
+	moved    chan struct{} // closed and replaced by each SetReadDeadline
 	// onSetReadDeadline, if set, runs once, at the start of the
 	// first SetReadDeadline call and before its deadline is stored.
 	onSetReadDeadline func()
@@ -52,13 +65,22 @@ func (f *fakeConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	f.sent = append(f.sent, cp)
 	if f.echo {
 		family := FamilyV4
-		if b[0] == 128 { // ICMPv6 echo-request
+		if b[0] == icmpv6EchoRequest {
 			family = FamilyV6
 		}
-		ident := uint16(b[4])<<8 | uint16(b[5])
-		seq := uint16(b[6])<<8 | uint16(b[7])
-		f.replies = append(f.replies, echoReplyFor(family, ident, seq))
+		ident := binary.BigEndian.Uint16(b[4:6])
+		seq := binary.BigEndian.Uint16(b[6:8])
+		f.replies = append(f.replies, fakeReply{
+			from: addr,
+			data: echoReplyFor(family, ident, seq, cp[8:]),
+		})
 		f.wakeLocked()
+	}
+	if f.onWrite != nil {
+		if extra := f.onWrite(cp, addr); len(extra) > 0 {
+			f.replies = append(f.replies, extra...)
+			f.wakeLocked()
+		}
 	}
 	return len(b), nil
 }
@@ -75,10 +97,11 @@ func (f *fakeConn) ReadFrom(b []byte) (int, net.Addr, error) {
 			return 0, nil, os.ErrDeadlineExceeded
 		}
 		if len(f.replies) > 0 {
-			n := copy(b, f.replies[0])
+			reply := f.replies[0]
 			f.replies = f.replies[1:]
+			n := copy(b, reply.data)
 			f.mu.Unlock()
-			return n, &net.IPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil
+			return n, reply.from, nil
 		}
 		if f.moved == nil {
 			f.moved = make(chan struct{})
@@ -262,12 +285,13 @@ func TestCycleRecordsRTTOnMatchedReply(t *testing.T) {
 	p := newPinger([]string{"1.1.1.1"})
 	addrs, _ := p.resolveTargets()
 	windows := map[string]*WindowStats{"1.1.1.1": mustNewWindow(t, p.WindowSize)}
-	// Pre-load a reply at seq=0 (the first seq this cycle issues).
-	reply := echoReplyFor(p.Family, p.Ident, 0)
-	conn := &fakeConn{replies: [][]byte{reply}}
+	conn := &fakeConn{echo: true}
 
 	buf := make([]byte, 1500)
-	nextSeq, _ := p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	nextSeq, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if nextSeq != 1 {
 		t.Errorf("nextSeq = %d, want 1 (one target ⇒ one seq consumed)", nextSeq)
@@ -280,6 +304,72 @@ func TestCycleRecordsRTTOnMatchedReply(t *testing.T) {
 	}
 }
 
+func TestCycleSendsFreshNoncePayload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		family  Family
+		targets []string
+	}{
+		{"v4", FamilyV4, []string{"1.1.1.1", "8.8.8.8"}},
+		{"v6", FamilyV6, []string{"2001:db8::1", "2001:db8::2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := newPinger(tc.targets)
+			p.Family = tc.family
+			addrs, err := p.resolveTargets()
+			if err != nil {
+				t.Fatalf("resolveTargets: %v", err)
+			}
+			windows := map[string]*WindowStats{}
+			for _, target := range p.Targets {
+				windows[target] = mustNewWindow(t, p.WindowSize)
+			}
+			conn := &fakeConn{echo: true}
+			buf := make([]byte, 1500)
+
+			seq, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+			if err != nil {
+				t.Fatalf("cycle 1: %v", err)
+			}
+			if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, seq); err != nil {
+				t.Fatalf("cycle 2: %v", err)
+			}
+
+			if len(conn.sent) != 4 {
+				t.Fatalf("sent %d requests, want 4", len(conn.sent))
+			}
+			seen := make(map[string]struct{}, len(conn.sent))
+			for i, pkt := range conn.sent {
+				if len(pkt) != 8+nonceSize {
+					t.Fatalf("req %d len = %d, want %d", i, len(pkt), 8+nonceSize)
+				}
+				payload := pkt[8:]
+				if bytes.Equal(payload, make([]byte, nonceSize)) {
+					t.Errorf("req %d nonce is all zeros", i)
+				}
+				if _, dup := seen[string(payload)]; dup {
+					t.Errorf("req %d reused nonce %x", i, payload)
+				}
+				seen[string(payload)] = struct{}{}
+				if tc.family == FamilyV4 {
+					if csum := internetChecksum(pkt); csum != 0 {
+						t.Errorf("req %d v4 checksum = %#x, want 0", i, csum)
+					}
+				} else if csum := binary.BigEndian.Uint16(pkt[2:4]); csum != 0 {
+					t.Errorf("req %d v6 checksum field = %#x, want 0", i, csum)
+				}
+			}
+			for _, target := range p.Targets {
+				if lost, total := windows[target].LossCounts(); lost != 0 || total != 2 {
+					t.Errorf("%s loss = %d of %d, want 0 of 2", target, lost, total)
+				}
+			}
+		})
+	}
+}
+
 func TestCycleRecordsLossOnNoReply(t *testing.T) {
 	t.Parallel()
 	p := newPinger([]string{"1.1.1.1"})
@@ -288,7 +378,9 @@ func TestCycleRecordsLossOnNoReply(t *testing.T) {
 	conn := &fakeConn{} // no replies queued
 
 	buf := make([]byte, 1500)
-	p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (no reply ⇒ lost)", lost, total)
@@ -365,12 +457,32 @@ func TestCycleCreditsEachTarget(t *testing.T) {
 			for _, target := range p.Targets {
 				windows[target] = mustNewWindow(t, p.WindowSize)
 			}
-			conn := &fakeConn{writeErrTo: tc.writeErrTo}
-			for _, seq := range tc.replies {
-				conn.replies = append(conn.replies, echoReplyFor(p.Family, p.Ident, seq))
+			bySeq := make(map[uint16]fakeReply)
+			conn := &fakeConn{
+				writeErrTo: tc.writeErrTo,
+				onWrite: func(b []byte, dst net.Addr) []fakeReply {
+					seq := binary.BigEndian.Uint16(b[6:8])
+					bySeq[seq] = fakeReply{
+						from: dst,
+						data: echoReplyFor(p.Family, p.Ident, seq, b[8:]),
+					}
+					return nil
+				},
+			}
+			conn.onSetReadDeadline = func() {
+				conn.mu.Lock()
+				defer conn.mu.Unlock()
+				for _, seq := range tc.replies {
+					if r, ok := bySeq[seq]; ok {
+						conn.replies = append(conn.replies, r)
+					}
+				}
 			}
 
-			nextSeq, sendFailed := p.cycle(context.Background(), conn, addrs, windows, make([]byte, 1500), tc.startSeq)
+			nextSeq, sendFailed, err := p.cycle(context.Background(), conn, addrs, windows, make([]byte, 1500), tc.startSeq)
+			if err != nil {
+				t.Fatalf("cycle: %v", err)
+			}
 
 			if nextSeq != tc.wantSeq {
 				t.Errorf("nextSeq = %d, want %d", nextSeq, tc.wantSeq)
@@ -394,14 +506,268 @@ func TestCycleIgnoresWrongIdent(t *testing.T) {
 	p := newPinger([]string{"1.1.1.1"})
 	addrs, _ := p.resolveTargets()
 	windows := map[string]*WindowStats{"1.1.1.1": mustNewWindow(t, p.WindowSize)}
-	stranger := echoReplyFor(p.Family, p.Ident^0xFFFF, 0)
-	conn := &fakeConn{replies: [][]byte{stranger}}
+	conn := &fakeConn{
+		onWrite: func(b []byte, dst net.Addr) []fakeReply {
+			seq := binary.BigEndian.Uint16(b[6:8])
+			return []fakeReply{{
+				from: dst,
+				data: echoReplyFor(p.Family, p.Ident^0xFFFF, seq, b[8:]),
+			}}
+		},
+	}
 
 	buf := make([]byte, 1500)
-	p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (stranger reply must be ignored)", lost, total)
+	}
+}
+
+// TestCycleValidatesReplySourceAndNonce pins the reply-matching rules
+// for both Families: a reply counts only when ident, seq, source IP,
+// and exact nonce payload all match a pending request; any reply that
+// fails a check is ignored and leaves the pending entry intact so a
+// genuine reply arriving later in the same cycle still counts.
+func TestCycleValidatesReplySourceAndNonce(t *testing.T) {
+	t.Parallel()
+	type familyFixture struct {
+		name      string
+		family    Family
+		target    string
+		wrongSrc  net.Addr
+		kernelSrc net.Addr // simulates Linux ReadFrom IP representation
+	}
+	families := []familyFixture{
+		{
+			name:      "v4",
+			family:    FamilyV4,
+			target:    "1.1.1.1",
+			wrongSrc:  &net.IPAddr{IP: net.IPv4(8, 8, 8, 8)},
+			kernelSrc: &net.IPAddr{IP: net.IP{1, 1, 1, 1}}, // 4-byte slice as ReadFrom returns
+		},
+		{
+			name:      "v6",
+			family:    FamilyV6,
+			target:    "2001:db8::1",
+			wrongSrc:  &net.IPAddr{IP: net.ParseIP("2001:db8::2")},
+			kernelSrc: &net.IPAddr{IP: net.ParseIP("2001:db8::1"), Zone: "eth0"},
+		},
+	}
+
+	type testCase struct {
+		name       string
+		makeReply  func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply
+		wantAccept bool
+	}
+
+	cases := []testCase{
+		{
+			name: "genuine reply",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, nonce)}
+			},
+			wantAccept: true,
+		},
+		{
+			name: "wrong source with matching nonce",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				return fakeReply{from: fx.wrongSrc, data: echoReplyFor(fx.family, ident, seq, nonce)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "nil source address",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				return fakeReply{from: nil, data: echoReplyFor(fx.family, ident, seq, nonce)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "non-IPAddr source address",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				return fakeReply{from: &net.UDPAddr{IP: net.ParseIP(fx.target), Port: 0}, data: echoReplyFor(fx.family, ident, seq, nonce)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "wrong nonce (one bit flipped)",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				bad := append([]byte(nil), nonce...)
+				bad[len(bad)-1] ^= 0x01
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, bad)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "missing payload",
+			makeReply: func(fx familyFixture, ident, seq uint16, _ []byte) fakeReply {
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, nil)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "truncated payload",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, nonce[:nonceSize-1])}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "oversized payload (one extra byte)",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				over := append(append([]byte(nil), nonce...), 0x00)
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, over)}
+			},
+			wantAccept: false,
+		},
+		{
+			name: "oversized payload (fills receive buffer)",
+			makeReply: func(fx familyFixture, ident, seq uint16, nonce []byte) fakeReply {
+				over := make([]byte, 1500)
+				copy(over, nonce)
+				return fakeReply{from: fx.kernelSrc, data: echoReplyFor(fx.family, ident, seq, over)}
+			},
+			wantAccept: false,
+		},
+	}
+
+	runValidationCycle := func(t *testing.T, fx familyFixture, onWrite func(b []byte, dst net.Addr) []fakeReply) (*WindowStats, *fakeConn) {
+		t.Helper()
+		p := newPinger([]string{fx.target})
+		p.Family = fx.family
+		addrs, err := p.resolveTargets()
+		if err != nil {
+			t.Fatalf("resolveTargets: %v", err)
+		}
+		windows := map[string]*WindowStats{fx.target: mustNewWindow(t, p.WindowSize)}
+		conn := &fakeConn{onWrite: onWrite}
+		if _, _, err := p.cycle(context.Background(), conn, addrs, windows, make([]byte, 1500), 0); err != nil {
+			t.Fatalf("cycle: %v", err)
+		}
+		return windows[fx.target], conn
+	}
+
+	for _, fx := range families {
+		t.Run(fx.name, func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					w, _ := runValidationCycle(t, fx, func(b []byte, _ net.Addr) []fakeReply {
+						ident := binary.BigEndian.Uint16(b[4:6])
+						seq := binary.BigEndian.Uint16(b[6:8])
+						return []fakeReply{tc.makeReply(fx, ident, seq, b[8:])}
+					})
+
+					wantLost := 1
+					if tc.wantAccept {
+						wantLost = 0
+					}
+					if lost, total := w.LossCounts(); lost != wantLost || total != 1 {
+						t.Errorf("loss = %d of %d, want %d of 1", lost, total, wantLost)
+					}
+				})
+
+				if tc.wantAccept {
+					continue
+				}
+				t.Run(tc.name+"_followed_by_genuine", func(t *testing.T) {
+					t.Parallel()
+					w, conn := runValidationCycle(t, fx, func(b []byte, _ net.Addr) []fakeReply {
+						ident := binary.BigEndian.Uint16(b[4:6])
+						seq := binary.BigEndian.Uint16(b[6:8])
+						invalid := tc.makeReply(fx, ident, seq, b[8:])
+						genuine := fakeReply{
+							from: fx.kernelSrc,
+							data: echoReplyFor(fx.family, ident, seq, b[8:]),
+						}
+						return []fakeReply{invalid, genuine}
+					})
+
+					if lost, total := w.LossCounts(); lost != 0 || total != 1 {
+						t.Errorf("loss = %d of %d, want 0 of 1 (invalid reply must leave pending entry for genuine reply)", lost, total)
+					}
+					if conn.queued() != 0 {
+						t.Errorf("queued replies left = %d, want 0", conn.queued())
+					}
+				})
+			}
+		})
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+// TestRunFailsOnRandomReadError verifies that a failure to read a
+// fresh nonce stops the Pinger without sending any echo request or
+// falling back to a predictable payload.
+func TestRunFailsOnRandomReadError(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("entropy unavailable")
+	cases := []struct {
+		name    string
+		targets []string
+		reader  io.Reader
+		wantErr error
+	}{
+		{
+			name:    "read error",
+			targets: []string{"1.1.1.1"},
+			reader:  errReader{err: boom},
+			wantErr: boom,
+		},
+		{
+			name:    "empty reader (EOF)",
+			targets: []string{"1.1.1.1"},
+			reader:  bytes.NewReader(nil),
+			wantErr: io.EOF,
+		},
+		{
+			name:    "short read",
+			targets: []string{"1.1.1.1"},
+			reader:  bytes.NewReader(make([]byte, nonceSize-1)),
+			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:    "second target short read sends nothing",
+			targets: []string{"1.1.1.1", "8.8.8.8"},
+			reader:  bytes.NewReader(make([]byte, nonceSize+4)),
+			wantErr: io.ErrUnexpectedEOF,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := newPinger(tc.targets)
+			p.randReader = tc.reader
+			conn := &fakeConn{echo: true}
+			d := &dialer{steps: []dialStep{{conn: conn, ifindex: 1}}}
+			sock := p.newSocket(d.dial, ifindexIs(1))
+			out := make(chan ProbeResult, 4)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			err := p.run(ctx, sock, out)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("run err = %v, want %v", err, tc.wantErr)
+			}
+			conn.mu.Lock()
+			sent := len(conn.sent)
+			conn.mu.Unlock()
+			if sent != 0 {
+				t.Errorf("sent %d packets after nonce read failure, want 0", sent)
+			}
+			if got := len(out); got != 0 {
+				t.Errorf("emitted %d ProbeResults after nonce read failure, want 0", got)
+			}
+		})
 	}
 }
 
@@ -418,23 +784,22 @@ func TestRunEmitsProbeResultPerCycle(t *testing.T) {
 	}
 }
 
-// echoReplyFor constructs an ICMP echo-reply with the given ident
-// and seq. Tests use it to feed the fakeConn's reply queue —
-// mirrors what a conn kernel would return.
-func echoReplyFor(family Family, ident, seq uint16) []byte {
-	replyType := byte(0) // ICMPv4 echo-reply
+// echoReplyFor constructs an ICMP echo-reply with the given ident,
+// seq, and payload. Tests use it to feed the fakeConn's reply queue —
+// mirrors what a kernel would return.
+func echoReplyFor(family Family, ident, seq uint16, payload []byte) []byte {
+	replyType := byte(icmpv4EchoReply)
 	if family == FamilyV6 {
-		replyType = 129
+		replyType = icmpv6EchoReply
 	}
-	b := make([]byte, 8)
+	b := make([]byte, 8+len(payload))
 	b[0] = replyType
 	b[1] = 0
 	// Checksum bytes 2-3 left zero; ParseEchoReply doesn't verify
 	// checksum.
-	b[4] = byte(ident >> 8)
-	b[5] = byte(ident)
-	b[6] = byte(seq >> 8)
-	b[7] = byte(seq)
+	binary.BigEndian.PutUint16(b[4:6], ident)
+	binary.BigEndian.PutUint16(b[6:8], seq)
+	copy(b[8:], payload)
 	return b
 }
 
@@ -603,7 +968,9 @@ func TestCycleRecordsLossOnSendFailure(t *testing.T) {
 	conn := &fakeConn{writeErr: errors.New("sendto: network is down")}
 
 	buf := make([]byte, 1500)
-	p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (send failure ⇒ lost)", lost, total)
@@ -622,7 +989,9 @@ func TestCycleRecordsLossOnReadError(t *testing.T) {
 	conn := &fakeConn{readErr: errors.New("recvfrom: bad file descriptor")}
 
 	buf := make([]byte, 1500)
-	p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (read fault ⇒ inflight lost)", lost, total)
@@ -638,12 +1007,14 @@ func TestCycleSkipsReadOnCancelledContext(t *testing.T) {
 	p := newPinger([]string{"1.1.1.1"})
 	addrs, _ := p.resolveTargets()
 	windows := map[string]*WindowStats{"1.1.1.1": mustNewWindow(t, p.WindowSize)}
-	conn := &fakeConn{replies: [][]byte{echoReplyFor(p.Family, p.Ident, 0)}}
+	conn := &fakeConn{replies: []fakeReply{{from: addrs["1.1.1.1"], data: echoReplyFor(p.Family, p.Ident, 0, nil)}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	buf := make([]byte, 1500)
-	p.cycle(ctx, conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(ctx, conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (cancelled ctx ⇒ read window skipped)", lost, total)
@@ -653,24 +1024,30 @@ func TestCycleSkipsReadOnCancelledContext(t *testing.T) {
 	}
 }
 
-// TestCycleIgnoresUnknownSequence: a reply that matches our ident
-// but carries a seq we never sent (a stale reply from a previous
-// cycle, or a duplicate the kernel re-delivered) must be consumed
-// from the conn and dropped — not credited to a random inflight
-// entry. Pins the `if !known { continue }` branch in cycle().
+// TestCycleIgnoresUnknownSequence: a reply that matches our ident,
+// source IP, and nonce but carries a seq we never sent (a stale
+// reply from a previous cycle) must be consumed from the conn and
+// dropped — not credited to an inflight entry.
 func TestCycleIgnoresUnknownSequence(t *testing.T) {
 	t.Parallel()
 	p := newPinger([]string{"1.1.1.1"})
 	addrs, _ := p.resolveTargets()
 	windows := map[string]*WindowStats{"1.1.1.1": mustNewWindow(t, p.WindowSize)}
 	// cycle issues seq=0 for our one target. Queue a reply carrying
-	// the right ident but a different seq — matches "stale reply"
-	// from a previous cycle of the same socket.
-	stale := echoReplyFor(p.Family, p.Ident, 99)
-	conn := &fakeConn{replies: [][]byte{stale}}
+	// the right ident, source IP, and payload but a different seq.
+	conn := &fakeConn{
+		onWrite: func(b []byte, dst net.Addr) []fakeReply {
+			return []fakeReply{{
+				from: dst,
+				data: echoReplyFor(p.Family, p.Ident, 99, b[8:]),
+			}}
+		},
+	}
 
 	buf := make([]byte, 1500)
-	p.cycle(context.Background(), conn, addrs, windows, buf, 0)
+	if _, _, err := p.cycle(context.Background(), conn, addrs, windows, buf, 0); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
 
 	if lost, total := windows["1.1.1.1"].LossCounts(); lost != 1 || total != 1 {
 		t.Errorf("loss = %d of %d, want 1 of 1 (no matching-seq reply ⇒ inflight lost)", lost, total)

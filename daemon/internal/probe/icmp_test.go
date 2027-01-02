@@ -58,14 +58,31 @@ func TestEchoRequestBytesV4Layout(t *testing.T) {
 }
 
 // TestEchoRequestBytesV4ChecksumValid: the checksum field must be set
-// to the value that makes the whole packet's Internet-checksum zero.
-// Confirms by re-running the checksum over the full packet (header
-// + payload) and checking the result is zero.
+// to the value that makes the whole packet's Internet-checksum zero,
+// across short, odd, and nonce-sized payloads. Confirms by re-running
+// the checksum over the full packet (header + payload) and checking
+// the result is zero.
 func TestEchoRequestBytesV4ChecksumValid(t *testing.T) {
 	t.Parallel()
-	b := EchoRequestBytes(FamilyV4, 0xBEEF, 0x0001, []byte("wanwatch"))
-	if got := internetChecksum(b); got != 0 {
-		t.Errorf("checksum over signed packet = %#x, want 0 (any non-zero means the inserted checksum is wrong)", got)
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"short", []byte("wanwatch")},
+		{"odd", []byte("wanwatch!")},
+		{"nonce-16", []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			b := EchoRequestBytes(FamilyV4, 0xBEEF, 0x0001, tc.payload)
+			if got := internetChecksum(b); got != 0 {
+				t.Errorf("checksum over signed packet = %#x, want 0 (any non-zero means the inserted checksum is wrong)", got)
+			}
+			if !bytes.Equal(b[8:], tc.payload) {
+				t.Errorf("payload = %x, want %x", b[8:], tc.payload)
+			}
+		})
 	}
 }
 
@@ -75,12 +92,16 @@ func TestEchoRequestBytesV4ChecksumValid(t *testing.T) {
 // pseudo-header that userspace can't see.
 func TestEchoRequestBytesV6KernelChecksum(t *testing.T) {
 	t.Parallel()
-	b := EchoRequestBytes(FamilyV6, 0xBEEF, 0x0001, []byte("wanwatch"))
+	payload := []byte{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10}
+	b := EchoRequestBytes(FamilyV6, 0xBEEF, 0x0001, payload)
 	if got, want := b[0], byte(128); got != want {
 		t.Errorf("v6 type byte = %d, want %d (echo request)", got, want)
 	}
 	if got := binary.BigEndian.Uint16(b[2:4]); got != 0 {
 		t.Errorf("v6 checksum field = %#x, want 0 (kernel fills on send)", got)
+	}
+	if !bytes.Equal(b[8:], payload) {
+		t.Errorf("payload = %x, want %x", b[8:], payload)
 	}
 }
 
@@ -106,7 +127,7 @@ func TestParseEchoReplyV4(t *testing.T) {
 	binary.BigEndian.PutUint16(b[6:8], 0x5678)
 	copy(b[8:], []byte("data"))
 
-	ident, seq, err := ParseEchoReply(FamilyV4, b)
+	ident, seq, payload, err := ParseEchoReply(FamilyV4, b)
 	if err != nil {
 		t.Fatalf("ParseEchoReply error: %v", err)
 	}
@@ -115,6 +136,9 @@ func TestParseEchoReplyV4(t *testing.T) {
 	}
 	if seq != 0x5678 {
 		t.Errorf("seq = %#x, want 0x5678", seq)
+	}
+	if !bytes.Equal(payload, []byte("data")) {
+		t.Errorf("payload = %q, want %q", payload, "data")
 	}
 }
 
@@ -125,18 +149,21 @@ func TestParseEchoReplyV6(t *testing.T) {
 	binary.BigEndian.PutUint16(b[4:6], 0xABCD)
 	binary.BigEndian.PutUint16(b[6:8], 0x0001)
 
-	ident, seq, err := ParseEchoReply(FamilyV6, b)
+	ident, seq, payload, err := ParseEchoReply(FamilyV6, b)
 	if err != nil {
 		t.Fatalf("ParseEchoReply error: %v", err)
 	}
 	if ident != 0xABCD || seq != 0x0001 {
 		t.Errorf("(ident, seq) = (%#x, %#x), want (0xABCD, 0x0001)", ident, seq)
 	}
+	if len(payload) != 0 {
+		t.Errorf("payload = %x, want empty", payload)
+	}
 }
 
 func TestParseEchoReplyRejectsShort(t *testing.T) {
 	t.Parallel()
-	_, _, err := ParseEchoReply(FamilyV4, []byte{0, 0, 0})
+	_, _, _, err := ParseEchoReply(FamilyV4, []byte{0, 0, 0})
 	if !errors.Is(err, ErrReplyTooShort) {
 		t.Errorf("err = %v, want ErrReplyTooShort", err)
 	}
@@ -147,7 +174,7 @@ func TestParseEchoReplyRejectsRequestTypeAsReply(t *testing.T) {
 	// A v4 echo *request* (type 8) is not a reply.
 	b := make([]byte, 8)
 	b[0] = 8
-	_, _, err := ParseEchoReply(FamilyV4, b)
+	_, _, _, err := ParseEchoReply(FamilyV4, b)
 	if !errors.Is(err, ErrUnexpectedType) {
 		t.Errorf("err = %v, want ErrUnexpectedType", err)
 	}
@@ -158,7 +185,7 @@ func TestParseEchoReplyRejectsV6ReplyAsV4(t *testing.T) {
 	// v6 reply type (129) is not a v4 reply.
 	b := make([]byte, 8)
 	b[0] = 129
-	_, _, err := ParseEchoReply(FamilyV4, b)
+	_, _, _, err := ParseEchoReply(FamilyV4, b)
 	if !errors.Is(err, ErrUnexpectedType) {
 		t.Errorf("err = %v, want ErrUnexpectedType", err)
 	}
@@ -169,7 +196,7 @@ func TestParseEchoReplyRejectsV4ReplyAsV6(t *testing.T) {
 	// v4 reply type (0) is not a v6 reply.
 	b := make([]byte, 8)
 	b[0] = 0
-	_, _, err := ParseEchoReply(FamilyV6, b)
+	_, _, _, err := ParseEchoReply(FamilyV6, b)
 	if !errors.Is(err, ErrUnexpectedType) {
 		t.Errorf("err = %v, want ErrUnexpectedType", err)
 	}
@@ -217,16 +244,19 @@ func FuzzParseEchoReply(f *testing.F) {
 			family = FamilyV6
 		}
 
-		ident, seq, err := ParseEchoReply(family, data)
+		ident, seq, payload, err := ParseEchoReply(family, data)
 		if err == nil {
 			// Accept path: ident/seq must equal the bytes at the
-			// fixed offsets, otherwise the decoder is reading from
-			// the wrong place.
+			// fixed offsets and payload must match the trailing bytes,
+			// otherwise the decoder is reading from the wrong place.
 			wantIdent := uint16(data[4])<<8 | uint16(data[5])
 			wantSeq := uint16(data[6])<<8 | uint16(data[7])
 			if ident != wantIdent || seq != wantSeq {
 				t.Errorf("decode mismatch: (ident, seq) = (%#x, %#x); bytes say (%#x, %#x)",
 					ident, seq, wantIdent, wantSeq)
+			}
+			if !bytes.Equal(payload, data[8:]) {
+				t.Errorf("payload mismatch: got %x, want %x", payload, data[8:])
 			}
 			return
 		}
@@ -249,18 +279,19 @@ func TestInternetChecksumOddLength(t *testing.T) {
 }
 
 // TestEchoRoundTrip: construct an echo *request*, flip its type to the
-// matching *reply*, and parse it. The identifier and sequence should
-// round-trip cleanly.
+// matching *reply*, and parse it. The identifier, sequence, and
+// payload should round-trip cleanly.
 func TestEchoRoundTrip(t *testing.T) {
 	t.Parallel()
 	const (
 		ident uint16 = 0xCAFE
 		seq   uint16 = 0x0042
 	)
+	wantPayload := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}
 	for _, family := range []Family{FamilyV4, FamilyV6} {
 		t.Run(family.String(), func(t *testing.T) {
 			t.Parallel()
-			req := EchoRequestBytes(family, ident, seq, []byte("rt"))
+			req := EchoRequestBytes(family, ident, seq, wantPayload)
 			// Flip request → reply: v4 (8→0), v6 (128→129).
 			reply := make([]byte, len(req))
 			copy(reply, req)
@@ -270,12 +301,15 @@ func TestEchoRoundTrip(t *testing.T) {
 			case FamilyV6:
 				reply[0] = icmpv6EchoReply
 			}
-			gotIdent, gotSeq, err := ParseEchoReply(family, reply)
+			gotIdent, gotSeq, gotPayload, err := ParseEchoReply(family, reply)
 			if err != nil {
 				t.Fatalf("ParseEchoReply error: %v", err)
 			}
 			if gotIdent != ident || gotSeq != seq {
 				t.Errorf("(ident, seq) = (%#x, %#x), want (%#x, %#x)", gotIdent, gotSeq, ident, seq)
+			}
+			if !bytes.Equal(gotPayload, wantPayload) {
+				t.Errorf("payload = %x, want %x", gotPayload, wantPayload)
 			}
 		})
 	}

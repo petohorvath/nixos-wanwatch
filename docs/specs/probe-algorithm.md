@@ -12,17 +12,21 @@ on every tick (intervalMs):
         emit ProbeResult{stats: Aggregate(windows)}
         continue
     for each target in Targets:
+        nonce[target] := 16 random bytes from crypto/rand (read failure stops the daemon)
+    for each target in Targets:
         seq := next sequence (per-Pinger uint16, monotonic mod 2^16)
-        sendEcho(target, ident=identForWanFamily, seq=seq)
-        record (seq → target, send-time)
+        sendEcho(target, ident=identForWanFamily, seq=seq, payload=nonce[target])
+        record (seq → target, targetIP, nonce[target], send-time)
     deadline := now + timeoutMs
     setReadDeadline(deadline)
     while replies pending:
-        pkt := receive (blocks until deadline)
-        if pkt is timeout: break
-        (ident', seq') := parseReply(pkt)
+        (pkt, srcIP) := receive (blocks until deadline)
+        if timeout: break
+        (ident', seq', payload') := parseReply(pkt)
         if ident' != ident: ignore (someone else's reply)
         if seq' not in pending: ignore (late reply from a previous cycle)
+        if srcIP != pending[seq'].targetIP: ignore (wrong source IP)
+        if payload' != pending[seq'].nonce: ignore (wrong, missing, truncated, or oversized payload)
         rtt := now - send-time of seq'
         windows[target].Push(Sample{RTTMicros: rtt})
         remove seq' from pending
@@ -32,7 +36,7 @@ on every tick (intervalMs):
     emit ProbeResult{stats: Aggregate(windows)}
 ```
 
-A failed send records its Sample as Lost at once. Cancellation pulls the read deadline in, so a shutdown ends a blocked read without waiting out `timeoutMs`; the pull is armed after the cycle sets its deadline, so the cycle cannot overwrite it.
+A failed send records its Sample as Lost at once. A failure to read random bytes stops the daemon before any echo of that cycle is sent, never falling back to a predictable payload and never reporting an entropy error as WAN packet loss: Go's `crypto/rand` aborts the process on an unrecoverable OS random failure, and the Pinger also treats any returned error from its random source as fatal; systemd then restarts the daemon. Cancellation pulls the read deadline in, so a shutdown ends a blocked read without waiting out `timeoutMs`; the pull is armed after the cycle sets its deadline, so the cycle cannot overwrite it.
 
 Source: `daemon/internal/probe/pinger.go:run` and `cycle`.
 
@@ -46,11 +50,19 @@ Each Pinger socket gets a stable 16-bit identifier. `AllocateIdents` derives it 
 
 A Pinger silently drops replies whose `ident` does not match its own; they belong to another (WAN, Family) socket.
 
-## Sequence numbers
+## Sequence numbers and reply validation
 
-Each Pinger keeps a `uint16` sequence that increments across cycles and wraps at `2^16` (every 65,536 cycles). Per cycle, it maintains a `sent[seq] → (target, sendTime)` map and drops replies whose `seq` is not pending.
+Each Pinger keeps a `uint16` sequence that increments across echoes and wraps at `2^16` (every 65,536 echoes). For every Target in a cycle, it reads a fresh 16-byte nonce from `crypto/rand`, sends it as the echo payload, and stores `pending[seq] → (target, targetIP, nonce, sendTime)`.
 
-A reply arriving after its cycle's deadline is ignored, because its `seq` is not in the new cycle's pending map. That Target's Sample was already recorded as Lost.
+A reply counts as a successful Sample only when every check passes:
+
+1. The ICMP/ICMPv6 type is the echo-reply type for the Pinger's Family (`0` for v4, `129` for v6) and the header is at least 8 bytes.
+2. `ident` matches the Pinger's allocated identifier.
+3. `seq` is in `pending` for the current cycle.
+4. The reply's source IP equals `pending[seq].targetIP`.
+5. The reply's payload equals `pending[seq].nonce` in both length (16 bytes) and bytes, compared in constant time.
+
+Any reply that fails a check — including a wrong source IP, a mismatched nonce, a missing or truncated payload, an oversized payload, or a late reply from a previous cycle — is ignored and leaves `pending` unchanged, so the genuine reply arriving later in the same cycle still counts.
 
 ## Wire format
 
@@ -62,17 +74,17 @@ ICMPv4 (RFC 792):
 +--------+--------+----------------+
 | ident (16 bits) | seq (16 bits)  |
 +-----------------+----------------+
-| payload (optional, 0+ bytes)     |
+| nonce (16 bytes, crypto/rand)    |
 +----------------------------------+
 ```
 
-ICMPv6 (RFC 4443) is identical except that `type = 128`. Echo replies use `type = 0` (v4) and `type = 129` (v6).
+ICMPv6 (RFC 4443) is identical except that `type = 128`. Echo replies use `type = 0` (v4) and `type = 129` (v6) and echo the 16-byte nonce verbatim.
 
 `daemon/internal/probe/icmp.go:EchoRequestBytes` builds the request:
 
 | Family | Checksum                                           | Notes                                                                                                                                                                      |
 | ------ | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| v4     | Computed by the daemon (RFC 1071 one's complement) | The daemon fills it in.                                                                                                                                                    |
+| v4     | Computed by the daemon (RFC 1071 one's complement) | The daemon computes it over the 8-byte header and the 16-byte nonce payload.                                                                                               |
 | v6     | Computed by the kernel on send                     | The daemon leaves it zero; the kernel fills it on `IPPROTO_ICMPV6` raw sockets (RFC 3542 `IPV6_CHECKSUM`), since only the kernel knows the pseudo-header's source address. |
 
 ## Socket setup
